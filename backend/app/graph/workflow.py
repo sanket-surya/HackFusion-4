@@ -7,6 +7,7 @@ from typing import Any
 from uuid import uuid4
 
 from langgraph.graph import END, START, StateGraph
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend.app.config import Settings, get_settings
@@ -100,15 +101,14 @@ def _save_checkpoint(
     state: GrievanceState,
     pending_interrupt: str | None,
 ) -> None:
-    existing = (
-        session.query(GraphCheckpoint)
-        .filter(
+    """Upsert a graph checkpoint using modern SQLAlchemy 2.0 select() style."""
+    existing = session.scalars(
+        select(GraphCheckpoint).where(
             GraphCheckpoint.thread_id == thread_id,
             GraphCheckpoint.checkpoint_ns == "",
             GraphCheckpoint.checkpoint_id == checkpoint_id,
         )
-        .one_or_none()
-    )
+    ).one_or_none()
     payload = serialize_state_for_checkpoint(state)
     if existing is None:
         session.add(
@@ -127,12 +127,13 @@ def _save_checkpoint(
 
 
 def _load_latest_checkpoint(session: Session, thread_id: str) -> GraphCheckpoint | None:
-    return (
-        session.query(GraphCheckpoint)
-        .filter(GraphCheckpoint.thread_id == thread_id)
+    """Load most recent checkpoint using modern SQLAlchemy 2.0 select() style."""
+    return session.scalars(
+        select(GraphCheckpoint)
+        .where(GraphCheckpoint.thread_id == thread_id)
         .order_by(GraphCheckpoint.updated_at.desc())
-        .first()
-    )
+        .limit(1)
+    ).first()
 
 
 def run_intake_draft_workflow(

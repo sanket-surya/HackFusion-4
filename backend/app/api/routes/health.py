@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import time
+
 from fastapi import APIRouter, Depends
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from backend.app.config import get_settings
-from backend.app.db.models import CategoryMaster, DepartmentDirectory, GrievanceHistory
+from backend.app.db.models import CategoryMaster, DepartmentDirectory, Grievance, GrievanceHistory
 from backend.app.db.session import get_db
 
 router = APIRouter(tags=["health"])
@@ -26,14 +28,15 @@ def api_root() -> dict[str, object]:
         "health_url": "/api/health",
         "endpoints": {
             "intake_draft": "POST /api/intake/draft",
-            "submit_grievance": "POST /api/grievances",
+            "intake_confirm": "POST /api/intake/confirm/{grievance_id}",
             "list_grievances": "GET /api/grievances",
+            "grievance_detail": "GET /api/grievances/{id}",
             "review_queue": "GET /api/review-queue",
-            "incidents": "GET /api/incidents",
-            "hotspots": "GET /api/analytics/hotspots",
-            "notifications": "GET /api/notifications",
-            "audit_logs": "GET /api/audit-logs",
-            "traces": "GET /api/traces",
+            "hotspots": "GET /api/operations/hotspots",
+            "audit_logs": "GET /api/audit",
+            "traces": "GET /api/traces/{grievance_id}",
+            "categories": "GET /api/categories",
+            "departments": "GET /api/departments",
         },
     }
 
@@ -41,27 +44,114 @@ def api_root() -> dict[str, object]:
 @router.get("/health")
 @router.get("/api/health")
 def health_check(db: Session = Depends(get_db)) -> dict[str, object]:
-    """Return service status, active storage/LLM/Langfuse modes, and seed counts."""
+    """Detailed health check: DB latency, LLM circuit breaker, Redis, Langfuse, SLA monitor."""
     settings = get_settings()
-    categories = db.scalar(select(func.count()).select_from(CategoryMaster)) or 0
-    departments = db.scalar(select(func.count()).select_from(DepartmentDirectory)) or 0
-    history = db.scalar(select(func.count()).select_from(GrievanceHistory)) or 0
 
-    db_backend = "postgresql_pgvector" if settings.is_postgres else "sqlite_local_fallback"
-    lf_mode = "langfuse_sdk" if settings.langfuse_configured else "local_trace_fallback"
+    # --- DB check with latency ---
+    db_status: dict[str, object]
+    try:
+        t0 = time.perf_counter()
+        categories = db.scalar(select(func.count()).select_from(CategoryMaster)) or 0
+        departments = db.scalar(select(func.count()).select_from(DepartmentDirectory)) or 0
+        history = db.scalar(select(func.count()).select_from(GrievanceHistory)) or 0
+        active_grievances = db.scalar(select(func.count()).select_from(Grievance)) or 0
+        db_latency_ms = round((time.perf_counter() - t0) * 1000, 2)
+        db_status = {
+            "status": "ok",
+            "backend": "postgresql_pgvector" if settings.is_postgres else "sqlite_local_fallback",
+            "latency_ms": db_latency_ms,
+            "seeded_counts": {
+                "categories": categories,
+                "departments": departments,
+                "history_records": history,
+                "active_grievances": active_grievances,
+            },
+        }
+    except Exception as exc:
+        db_status = {"status": "error", "detail": str(exc)}
+
+    # --- LLM + circuit breaker ---
+    llm_status: dict[str, object]
+    try:
+        from backend.app.services.circuit_breaker import get_circuit_breaker
+
+        cb = get_circuit_breaker()
+        llm_status = {
+            "status": "ok",
+            "provider": settings.active_llm_mode,
+            "circuit_breaker": cb.state,
+            "failure_count": cb.failure_count,
+        }
+        if cb.state == "OPEN":
+            llm_status["status"] = "degraded"
+            llm_status["note"] = "Circuit OPEN — using mock_local_structured fallback"
+    except Exception as exc:
+        llm_status = {"status": "unknown", "detail": str(exc)}
+
+    # --- Redis / cache ---
+    redis_url = settings.redis_url.strip()
+    cache_status: dict[str, object]
+    if redis_url:
+        try:
+            import redis as _redis
+
+            r = _redis.from_url(redis_url, socket_connect_timeout=0.5)
+            r.ping()
+            cache_status = {"status": "ok", "mode": "redis", "url_configured": True}
+        except Exception as exc:
+            cache_status = {
+                "status": "degraded",
+                "mode": "in_memory_ttl_fallback",
+                "reason": str(exc),
+            }
+    else:
+        cache_status = {
+            "status": "ok",
+            "mode": "in_memory_ttl_fallback",
+            "reason": "REDIS_URL not configured",
+        }
+
+    # --- Langfuse ---
+    lf_status: dict[str, object] = {
+        "status": "ok",
+        "mode": "langfuse_sdk" if settings.langfuse_configured else "local_json_fallback",
+    }
+
+    # --- SLA monitor ---
+    sla_mon_status: dict[str, object]
+    try:
+        from backend.app.services.sla_monitor import get_monitor_status
+
+        mon = get_monitor_status()
+        sla_mon_status = {
+            "status": "ok" if mon["running"] else "stopped",
+            "running": mon["running"],
+            "last_run": mon["last_run"],
+            "last_checked": mon["last_checked"],
+            "last_updated": mon["last_updated"],
+            "overdue_count": mon["overdue_count"],
+        }
+    except Exception as exc:
+        sla_mon_status = {"status": "unknown", "detail": str(exc)}
+
+    # Aggregate overall status
+    overall = "ok"
+    if db_status.get("status") == "error":
+        overall = "error"
+    elif llm_status.get("status") == "degraded" or cache_status.get("status") == "degraded":
+        overall = "degraded"
 
     return {
-        "status": "ok",
+        "status": overall,
         "app_name": settings.app_name,
+        "version": "0.1.0",
         "demo_mode": settings.demo_mode,
-        "database_backend": db_backend,
-        "llm_mode": settings.active_llm_mode,
-        "langfuse_mode": lf_mode,
-        "redis_mode": "redis" if settings.redis_url.strip() else "in_memory_fallback",
-        "seeded_counts": {
-            "categories": categories,
-            "departments": departments,
-            "history": history,
+        "checks": {
+            "db": db_status,
+            "llm_provider": llm_status,
+            "cache": cache_status,
+            "langfuse": lf_status,
+            "sla_monitor": sla_mon_status,
         },
         "disclaimer": (
             "All dataset records, SLAs, department contacts, and work orders are synthetic "

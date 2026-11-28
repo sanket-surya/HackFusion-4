@@ -65,7 +65,12 @@ def test_phase1_health_and_catalog_endpoints(
         assert health.status_code == 200
         payload = health.json()
         assert payload["status"] == "ok"
-        assert payload["seeded_counts"] == {"categories": 30, "departments": 20, "history": 800}
+        # New detailed health response: seeded_counts live under checks.db
+        db_check = payload.get("checks", {}).get("db", {})
+        seeded = db_check.get("seeded_counts", payload.get("seeded_counts", {}))
+        assert seeded.get("categories") == 30
+        assert seeded.get("departments") == 20
+        assert seeded.get("history_records", seeded.get("history")) == 800
 
         cats = client.get("/api/categories")
         assert cats.status_code == 200

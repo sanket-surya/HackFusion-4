@@ -27,13 +27,19 @@ from scripts.seed_datasets import seed_database
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    """Initialize schema and ensure synthetic reference datasets are seeded."""
+    """Initialize schema, seed reference datasets, and start background services."""
     settings = get_settings()
     init_db(settings)
     factory = get_session_factory(settings)
     with factory() as session:
         seed_database(session, settings=settings)
+
+    # Start background SLA monitor (gracefully degrades if apscheduler not installed)
+    from backend.app.services.sla_monitor import start_sla_monitor, stop_sla_monitor
+
+    scheduler = start_sla_monitor(factory, settings)
     yield
+    stop_sla_monitor(scheduler)
 
 
 def create_app() -> FastAPI:
