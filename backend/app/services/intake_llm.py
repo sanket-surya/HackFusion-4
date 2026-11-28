@@ -20,6 +20,90 @@ from backend.app.services.embeddings import compute_embedding, cosine_similarity
 
 logger = logging.getLogger(__name__)
 
+# ---------------------------------------------------------------------------
+# Langfuse Prompt Registry – versioned system prompt (fallback to constant)
+# ---------------------------------------------------------------------------
+_INTAKE_PROMPT_TEMPLATE = (
+    "You are a grievance intake extraction assistant. Extract a structured JSON draft "
+    "using ONLY a category_id from the database list below. Never invent a category_id. "
+    "Include sentiment (CALM/CONCERNED/DISTRESSED/URGENT) and affected_scope "
+    "(INDIVIDUAL/LOCALITY/PUBLIC_HAZARD). Never reject or close a grievance. "
+    "Return concise_rationale without chain-of-thought. "
+    "Confidence must be between 0.0 and 1.0 representing classification confidence only."
+)
+
+
+def _get_intake_prompt(settings: Settings) -> str:
+    """Fetch versioned intake prompt from Langfuse registry; fallback to local constant."""
+    if settings.langfuse_configured:
+        try:
+            from backend.app.observability.langfuse_client import _get_shared_langfuse_client
+
+            lf = _get_shared_langfuse_client(settings)
+            prompt = lf.get_prompt("hackfusion-intake-v1", fallback="")
+            if prompt and prompt.prompt:
+                logger.debug("Loaded intake prompt from Langfuse registry (hackfusion-intake-v1)")
+                return prompt.prompt
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Langfuse prompt registry unavailable, using local fallback (%s)", exc)
+    return _INTAKE_PROMPT_TEMPLATE
+
+
+# ---------------------------------------------------------------------------
+# Multilingual transliteration stub (Marathi/Hindi → English civic terms)
+# ---------------------------------------------------------------------------
+# In production: replace with Google Translate API or IndicTrans2 model.
+# For demo/offline: deterministic mapping of common Devanagari civic terms.
+_MR_HI_TO_EN: dict[str, str] = {
+    "खड्डा": "pothole",
+    "गड्ढा": "pothole",
+    "रस्ता": "road",
+    "पाणी": "water",
+    "कचरा": "garbage",
+    "गटार": "drain",
+    "नाला": "drain",
+    "नाली": "drain",
+    "पथदिवा": "streetlight",
+    "पाईपलाईन": "pipeline",
+    "गळती": "leakage",
+    "पाणी पुरवठा": "water supply",
+    "दूषित पाणी": "contaminated water",
+    "कचरा गाडी": "garbage vehicle",
+    "पायवाट": "footpath",
+    "फुटपाथ": "footpath",
+    "वीज तार": "electric wire",
+    "प्रमाणपत्र": "certificate",
+    "सातबारा": "7/12 land record",
+    "जमीन नोंद": "land record",
+    "ग्रामपंचायत": "gram panchayat",
+    "उद्यान": "public park",
+    "महिला सुरक्षा": "women safety",
+    "छेडछाड": "harassment",
+    "बाल सुरक्षा": "child safety",
+    "शाळा": "school",
+    "बस स्थानक": "bus stop",
+    "कृषी": "agriculture",
+    "कालवा": "canal",
+    "पशुवैद्यकीय": "veterinary",
+    "रेशन": "ration",
+    "पूर": "flooding",
+}
+
+
+def _transliterate_to_english(text: str, detected_lang: str) -> str:
+    """Map Devanagari civic keywords to English equivalents before LLM/classifier.
+
+    Multi-word phrases are replaced first (longest-match priority) so that
+    "पाणी पुरवठा" → "water supply" before "पाणी" → "water" runs.
+    """
+    if detected_lang == "en":
+        return text
+    result = text
+    # Sort by descending length so multi-word phrases match before single words
+    for native, english in sorted(_MR_HI_TO_EN.items(), key=lambda kv: len(kv[0]), reverse=True):
+        result = result.replace(native, english)
+    return result
+
 # Multilingual & domain cues mapped to category IDs (categories are still validated against DB)
 KEYWORD_HINTS: dict[str, list[str]] = {
     "C001": [
@@ -335,6 +419,10 @@ def run_structured_intake(
     cfg = settings or get_settings()
     mode = cfg.active_llm_mode
 
+    # Transliterate Marathi/Hindi Devanagari civic terms → English before classification
+    language = detect_language(complaint_text, language)
+    complaint_text = _transliterate_to_english(complaint_text, language)
+
     if mode in {"gemini", "openai"}:
         categories = list(
             session.scalars(select(CategoryMaster).order_by(CategoryMaster.category_id)).all()
@@ -344,15 +432,9 @@ def run_structured_intake(
             f"(default_priority={c.default_priority})"
             for c in categories
         )
-        system_prompt = (
-            "You are a grievance intake extraction assistant. Extract a structured JSON draft "
-            "using ONLY a category_id from the database list below. Never invent a category_id. "
-            "Include sentiment (CALM/CONCERNED/DISTRESSED/URGENT) and affected_scope "
-            "(INDIVIDUAL/LOCALITY/PUBLIC_HAZARD). Never reject or close a grievance. "
-            "Return concise_rationale without chain-of-thought. "
-            "Confidence must be between 0.0 and 1.0 representing classification confidence only."
-            f"\n\nValid categories:\n{cat_catalog}"
-        )
+        # Fetch versioned prompt from Langfuse registry (fallback to local constant)
+        base_prompt = _get_intake_prompt(cfg)
+        system_prompt = base_prompt + f"\n\nValid categories:\n{cat_catalog}"
         user_prompt = (
             f"Language: {language}\n"
             f"Location hint: {location_hint or locality_hint or taluka_hint or 'None'}\n"
