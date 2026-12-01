@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend.app.db.models import (
+    CategoryMaster,
     DepartmentDirectory,
     Grievance,
     ReviewQueueItem,
+    SlaPrediction,
 )
 from backend.app.db.session import get_db
 from backend.app.schemas.review import ReviewActionRequest, ReviewQueueItemOut
@@ -19,6 +22,8 @@ from backend.app.security.auth import ActorContext, get_actor_context, require_o
 from backend.app.services.audit import append_audit_event
 from backend.app.services.cache import get_cache
 from backend.app.services.redaction import REDACTED_TEXT
+from backend.app.services.sla import compute_category_sla
+from backend.app.services.work_orders import issue_simulated_work_order
 
 router = APIRouter(prefix="/api/review-queue", tags=["review-queue"])
 
@@ -191,6 +196,63 @@ def act_on_review_item(
         tool_name="review_queue_action",
         tool_result=f"{item.review_status}:{grievance.status}",
     )
+
+    if action == "APPROVE":
+        cat = (
+            db.get(CategoryMaster, grievance.category_id)
+            if grievance.category_id
+            else None
+        )
+        dept_id = grievance.department_id or (cat.responsible_department_id if cat else None)
+        if dept_id:
+            dept = db.get(DepartmentDirectory, dept_id)
+            grievance.department_id = dept_id
+            if dept and not grievance.department_assigned:
+                grievance.department_assigned = dept.department_name
+            issue_simulated_work_order(
+                db,
+                grievance_id=grievance.grievance_id,
+                department_id=dept_id,
+                subcategory=grievance.subcategory,
+                location=grievance.location,
+                category=cat,
+                actor_type="OFFICER",
+                actor_name=actor.user_id,
+                created_by=f"OFFICER:{actor.user_id}",
+                confidence=grievance.confidence,
+                policy_result=grievance.policy_decision,
+                grievance=grievance,
+            )
+            grievance.work_order_created = True
+            grievance.human_review_required = False
+            existing_sla = db.scalars(
+                select(SlaPrediction).where(
+                    SlaPrediction.grievance_id == grievance.grievance_id
+                )
+            ).first()
+            if existing_sla is None and grievance.category_id:
+                sla_info = compute_category_sla(
+                    db,
+                    category_id=grievance.category_id,
+                    submission_date=datetime.now(UTC),
+                    fallback_sla_days=int(grievance.sla_days or 5),
+                )
+                grievance.sla_days = sla_info["sla_days"]
+                grievance.due_date = sla_info["due_date"]
+                grievance.sla_risk = sla_info["sla_risk"]
+                db.add(
+                    SlaPrediction(
+                        id=f"SLA-{uuid4().hex[:12].upper()}",
+                        grievance_id=grievance.grievance_id,
+                        category_id=grievance.category_id,
+                        sla_days=int(sla_info["sla_days"]),
+                        submission_date=datetime.now(UTC),
+                        due_date=sla_info["due_date"],
+                        remaining_days=sla_info["remaining_days"],
+                        sla_risk=sla_info["sla_risk"],
+                        is_recommendation=True,
+                    )
+                )
 
     db.commit()
     get_cache().invalidate_prefix("hotspots:")

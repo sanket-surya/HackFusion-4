@@ -69,3 +69,25 @@ class IntakeDraftResponse(BaseModel):
     llm_mode: str
     trace_id: str | None = None
     data_origin: str = "SYNTHETIC_DEMO"
+
+
+class VoiceIntakeRequest(BaseModel):
+    """Voice complaint payload supporting base64 audio and/or transcript input."""
+
+    audio_base64: str | None = Field(default=None, max_length=2_000_000)
+    audio_filename: str = Field(default="voice_note.wav", max_length=255)
+    mime_type: str = Field(default="audio/wav", max_length=64)
+    transcript_override: str | None = Field(default=None, min_length=3, max_length=4000)
+    language: str = Field(default="en", max_length=16)
+    location_hint: str | None = Field(default=None, max_length=255)
+    taluka_hint: str | None = Field(default=None, max_length=100)
+    locality_hint: str | None = Field(default=None, max_length=120)
+    citizen_id: str = Field(default="demo-citizen", max_length=128)
+
+
+class VoiceIntakeResponse(IntakeDraftResponse):
+    """Draft response enriched with voice transcription metadata."""
+
+    transcribed_text: str
+    transcription_mode: str
+    audio_filename: str

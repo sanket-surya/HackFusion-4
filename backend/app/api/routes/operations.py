@@ -3,27 +3,34 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from backend.app.config import get_settings
 from backend.app.db.models import (
+    CategoryMaster,
     Grievance,
     GrievanceDuplicate,
     GrievanceHistory,
+    ReviewQueueItem,
     SimulatedNotification,
+    WorkOrder,
 )
 from backend.app.db.session import get_db
 from backend.app.schemas.grievance import (
     HotspotOut,
     IncidentClusterOut,
+    OperationsMetricsOut,
     SimulatedNotificationOut,
 )
 from backend.app.security.auth import ActorContext, get_actor_context, require_officer
 from backend.app.services.cache import get_cache
+from backend.app.services.circuit_breaker import get_circuit_breaker
 from backend.app.services.sla import calculate_sla_status
+from backend.app.services.sla_monitor import get_monitor_status
 
 router = APIRouter(prefix="/api", tags=["operations-intelligence"])
 
@@ -276,3 +283,81 @@ def list_taluka_hotspots(
         compute=_compute,
     )
     return [HotspotOut(**item) for item in cached[:limit]]
+
+
+@router.get("/operations/metrics", response_model=OperationsMetricsOut)
+@router.get("/analytics/metrics", response_model=OperationsMetricsOut)
+def get_operations_metrics(
+    db: Session = Depends(get_db),
+) -> OperationsMetricsOut:
+    """Return operational KPIs across live intake, auto-routing, SLA risk, and circuit breaker."""
+    settings = get_settings()
+    now = datetime.now(UTC)
+    cutoff_24h = now - timedelta(hours=24)
+
+    all_grievances = db.scalars(select(Grievance)).all()
+    total_grievances = len(all_grievances)
+
+    intake_24h = 0
+    auto_routed = 0
+    sla_breach = 0
+    cat_counts: dict[str, int] = defaultdict(int)
+    for g in all_grievances:
+        created = g.created_at or g.submission_date
+        if created is not None:
+            created_utc = created if created.tzinfo is not None else created.replace(tzinfo=UTC)
+            if created_utc >= cutoff_24h:
+                intake_24h += 1
+        if g.work_order_created and not g.human_review_required:
+            auto_routed += 1
+        if g.sla_risk == "OVERDUE":
+            sla_breach += 1
+        if g.category_id:
+            cat_counts[g.category_id] += 1
+
+    human_review_pending = (
+        db.scalar(
+            select(func.count())
+            .select_from(ReviewQueueItem)
+            .where(ReviewQueueItem.review_status == "PENDING")
+        )
+        or 0
+    )
+    work_orders_created = db.scalar(select(func.count()).select_from(WorkOrder)) or 0
+    dup_flagged_ids = db.scalars(select(GrievanceDuplicate.new_grievance_id).distinct()).all()
+    duplicate_flagged_count = len(dup_flagged_ids)
+
+    cat_names = {
+        c.category_id: c.subcategory
+        for c in db.scalars(select(CategoryMaster)).all()
+    }
+    top_categories = [
+        {
+            "category_id": cid,
+            "subcategory": cat_names.get(cid, cid),
+            "count": count,
+        }
+        for cid, count in sorted(cat_counts.items(), key=lambda kv: kv[1], reverse=True)[:5]
+    ]
+
+    denom = max(total_grievances, 1)
+    cb = get_circuit_breaker()
+    mon = get_monitor_status()
+    return OperationsMetricsOut(
+        total_grievances=total_grievances,
+        intake_last_24h=intake_24h,
+        auto_routed_count=auto_routed,
+        auto_routed_pct=round((auto_routed / denom) * 100.0, 1) if total_grievances else 0.0,
+        human_review_pending=int(human_review_pending),
+        sla_breach_count=sla_breach,
+        sla_breach_rate_pct=round((sla_breach / denom) * 100.0, 1) if total_grievances else 0.0,
+        duplicate_flagged_count=duplicate_flagged_count,
+        duplicate_rate_pct=(
+            round((duplicate_flagged_count / denom) * 100.0, 1) if total_grievances else 0.0
+        ),
+        work_orders_created=int(work_orders_created),
+        top_categories=top_categories,
+        circuit_breaker=cb.state,
+        llm_mode=settings.active_llm_mode,
+        sla_monitor_running=bool(mon.get("running", False)),
+    )

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import logging
 import re
 from dataclasses import dataclass
@@ -16,6 +18,7 @@ from backend.app.config import Settings, get_settings
 from backend.app.db.models import CategoryMaster, GrievanceHistory
 from backend.app.policy.confidence import evaluate_confidence
 from backend.app.schemas.intake import IntakeExtractionOutput
+from backend.app.services.circuit_breaker import get_circuit_breaker
 from backend.app.services.embeddings import compute_embedding, cosine_similarity
 
 logger = logging.getLogger(__name__)
@@ -440,64 +443,80 @@ def run_structured_intake(
             f"Location hint: {location_hint or locality_hint or taluka_hint or 'None'}\n"
             f"Complaint: {complaint_text}"
         )
-
-        # Dual-model failover: try primary (Gemini/OpenAI) → secondary → local
         providers = _build_provider_chain(cfg, mode)
-        for provider_mode, provider_model in providers:
-            try:
-                llm: BaseChatModel
-                if provider_mode == "gemini":
-                    from langchain_google_genai import ChatGoogleGenerativeAI
 
-                    llm = ChatGoogleGenerativeAI(
-                        model=provider_model,
-                        google_api_key=cfg.google_api_key,
-                        temperature=0,
-                    )
-                else:
-                    from langchain_openai import ChatOpenAI
+        def _invoke_chain() -> tuple[IntakeExtractionOutput, IntakeMetadata]:
+            last_exc: Exception | None = None
+            for provider_mode, provider_model in providers:
+                try:
+                    llm: BaseChatModel
+                    if provider_mode == "gemini":
+                        from langchain_google_genai import ChatGoogleGenerativeAI
 
-                    llm = ChatOpenAI(
-                        model=provider_model,
-                        api_key=SecretStr(cfg.openai_api_key),
-                        temperature=0,
-                    )
+                        llm = ChatGoogleGenerativeAI(
+                            model=provider_model,
+                            google_api_key=cfg.google_api_key,
+                            temperature=0,
+                        )
+                    else:
+                        from langchain_openai import ChatOpenAI
 
-                structured = llm.with_structured_output(IntakeExtractionOutput)
-                result = structured.invoke(
-                    [SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)]
-                )
-                if isinstance(result, IntakeExtractionOutput):
-                    valid_ids = {c.category_id for c in categories}
-                    if result.category_id not in valid_ids:
-                        result.category_id = None
-                        result.confidence = min(float(result.confidence or 0.5), 0.55)
-                    location_map = _known_locations(session)
-                    tal, loc, fmt = _extract_location(
-                        complaint_text,
-                        location_map,
-                        location_hint or result.location,
-                        taluka_hint or result.taluka,
-                        locality_hint or result.locality,
+                        llm = ChatOpenAI(
+                            model=provider_model,
+                            api_key=SecretStr(cfg.openai_api_key),
+                            temperature=0,
+                        )
+
+                    structured = llm.with_structured_output(IntakeExtractionOutput)
+                    result = structured.invoke(
+                        [SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)]
                     )
-                    result.taluka = tal or result.taluka
-                    result.locality = loc or result.locality
-                    result.location = fmt or result.location
-                    prompt_tokens = max(
-                        80, len(system_prompt.split()) + len(user_prompt.split())
+                    if isinstance(result, IntakeExtractionOutput):
+                        valid_ids = {c.category_id for c in categories}
+                        if result.category_id not in valid_ids:
+                            result.category_id = None
+                            result.confidence = min(float(result.confidence or 0.5), 0.55)
+                        location_map = _known_locations(session)
+                        tal, loc, fmt = _extract_location(
+                            complaint_text,
+                            location_map,
+                            location_hint or result.location,
+                            taluka_hint or result.taluka,
+                            locality_hint or result.locality,
+                        )
+                        result.taluka = tal or result.taluka
+                        result.locality = loc or result.locality
+                        result.location = fmt or result.location
+                        prompt_tokens = max(
+                            80, len(system_prompt.split()) + len(user_prompt.split())
+                        )
+                        return result, IntakeMetadata(
+                            llm_mode=provider_mode,
+                            model_name=provider_model,
+                            prompt_tokens=prompt_tokens,
+                            completion_tokens=85,
+                            total_tokens=prompt_tokens + 85,
+                        )
+                except Exception as exc:
+                    last_exc = exc
+                    logger.warning(
+                        "LLM provider %s (%s) failed, trying next (%s)",
+                        provider_mode,
+                        provider_model,
+                        exc,
                     )
-                    return result, IntakeMetadata(
-                        llm_mode=provider_mode,
-                        model_name=provider_model,
-                        prompt_tokens=prompt_tokens,
-                        completion_tokens=85,
-                        total_tokens=prompt_tokens + 85,
-                    )
-            except Exception as exc:
-                logger.warning(
-                    "LLM provider %s (%s) failed, trying next (%s)",
-                    provider_mode, provider_model, exc,
-                )
+            raise RuntimeError(f"All external LLM providers failed: {last_exc}")
+
+        return get_circuit_breaker().call(
+            _invoke_chain,
+            fallback=lambda: _fallback_extract(
+                session,
+                complaint_text=complaint_text,
+                location_hint=location_hint,
+                taluka_hint=taluka_hint,
+                locality_hint=locality_hint,
+            ),
+        )
 
     return _fallback_extract(
         session,
@@ -506,6 +525,87 @@ def run_structured_intake(
         taluka_hint=taluka_hint,
         locality_hint=locality_hint,
     )
+
+
+def transcribe_voice_complaint(
+    *,
+    audio_base64: str | None = None,
+    audio_filename: str = "voice_note.wav",
+    mime_type: str = "audio/wav",
+    transcript_override: str | None = None,
+    language: str = "en",
+    settings: Settings | None = None,
+) -> tuple[str, str, str]:
+    """Transcribe voice audio into text for structured intake.
+
+    Validates supplied base64 audio bytes, calls Gemini multimodal audio when enabled,
+    and deterministically falls back to local mock transcription when offline/mocked.
+    """
+    cfg = settings or get_settings()
+    if audio_base64:
+        try:
+            raw_bytes = base64.b64decode(audio_base64.strip(), validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError("Invalid base64 audio payload.") from exc
+        if not raw_bytes:
+            raise ValueError("Uploaded voice payload is empty.")
+
+    if transcript_override and transcript_override.strip():
+        text = transcript_override.strip()
+        return text, detect_language(text, language), "transcript_supplied"
+
+    if not audio_base64:
+        raise ValueError("Provide either audio_base64 or transcript_override for voice intake.")
+
+    def _mock_transcribe() -> tuple[str, str, str]:
+        lowered_name = audio_filename.lower()
+        if "marathi" in lowered_name or language == "mr":
+            text = "आमच्या वार्डात गटार तुंबले आहे आणि रस्त्यावर पाणी साचले आहे."
+            return text, "mr", "mock_voice_transcriber"
+        if "hindi" in lowered_name or language == "hi":
+            text = "हमारे मोहल्ले में गड्ढा और गटार की समस्या है, कृपया तुरंत कार्रवाई करें।"
+            return text, "hi", "mock_voice_transcriber"
+        text = (
+            "There is a damaged road pothole causing traffic safety issues "
+            "for commuters in our locality."
+        )
+        return text, detect_language(text, language), "mock_voice_transcriber"
+
+    if cfg.active_llm_mode == "gemini" and audio_base64:
+        def _gemini_transcribe() -> tuple[str, str, str]:
+            from langchain_google_genai import ChatGoogleGenerativeAI
+
+            llm = ChatGoogleGenerativeAI(
+                model=cfg.gemini_model,
+                google_api_key=cfg.google_api_key,
+                temperature=0,
+            )
+            msg = HumanMessage(
+                content=[
+                    {
+                        "type": "text",
+                        "text": (
+                            "Transcribe this citizen civic grievance voice note accurately "
+                            "in its original language (Marathi, Hindi, or English). "
+                            "Return only the transcript text."
+                        ),
+                    },
+                    {
+                        "type": "media",
+                        "mime_type": mime_type,
+                        "data": audio_base64.strip(),
+                    },
+                ]
+            )
+            response = llm.invoke([msg])
+            transcript = str(response.content).strip()
+            if len(transcript) < 3:
+                raise RuntimeError("Empty transcript returned by Gemini audio.")
+            return transcript, detect_language(transcript, language), "gemini_audio"
+
+        return get_circuit_breaker().call(_gemini_transcribe, fallback=_mock_transcribe)
+
+    return _mock_transcribe()
 
 
 def _build_provider_chain(

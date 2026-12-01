@@ -15,9 +15,7 @@ from backend.app.db.models import (
     Grievance,
     GrievanceDuplicate,
     ReviewQueueItem,
-    SimulatedNotification,
     SlaPrediction,
-    WorkOrder,
 )
 from backend.app.graph.state import GrievanceState
 from backend.app.observability.langfuse_client import SpanTimer, TraceSession
@@ -29,6 +27,10 @@ from backend.app.services.duplicates import detect_duplicate_candidates
 from backend.app.services.intake_llm import detect_language, run_structured_intake
 from backend.app.services.rag import index_live_grievance_embedding, retrieve_supporting_cases
 from backend.app.services.sla import compute_category_sla, count_overdue_related_history
+from backend.app.services.work_orders import (
+    issue_simulated_work_order,
+    record_simulated_notification,
+)
 
 
 def _holistic_priority(default_priority: str, *, sentiment: str, affected_scope: str) -> str:
@@ -42,35 +44,6 @@ def _holistic_priority(default_priority: str, *, sentiment: str, affected_scope:
     if is_public_urgent:
         base = max(base, 2)
     return inv[base]
-
-
-def _record_simulated_notification(
-    session: Session,
-    *,
-    grievance_id: str,
-    department: DepartmentDirectory | None,
-    message_summary: str,
-) -> str:
-    """Persist a non-operational mock webhook / notification entry (never dispatched)."""
-    notif_id = f"NOTIF-SIM-{uuid4().hex[:10].upper()}"
-    session.add(
-        SimulatedNotification(
-            id=notif_id,
-            grievance_id=grievance_id,
-            department_id=department.department_id if department else None,
-            channel=department.contact_channel if department else "simulated_internal_queue",
-            target_placeholder=(
-                department.contact_email_demo if department else "review-queue@example.invalid"
-            ),
-            mock_webhook_id=(
-                department.mock_webhook_id if department else "MOCK-WEBHOOK-HUMAN-REVIEW"
-            ),
-            message_summary=message_summary[:500],
-            is_simulated=True,
-            dispatched_externally=False,
-        )
-    )
-    return notif_id
 
 
 def intake_node(
@@ -565,7 +538,7 @@ def human_review_node(
             if state.get("department_id")
             else None
         )
-        _record_simulated_notification(
+        record_simulated_notification(
             session,
             grievance_id=grievance_id,
             department=dept_hr,
@@ -998,47 +971,22 @@ def action_node(
     if can_create_wo:
         cat_id = state.get("category_id")
         cat = session.get(CategoryMaster, cat_id) if cat_id else None
-        work_order_id = f"WO-SIM-{uuid4().hex[:10].upper()}"
-        session.add(
-            WorkOrder(
-                work_order_id=work_order_id,
-                grievance_id=grievance_id,
-                department_id=str(state["department_id"]),
-                assignee=cat.default_assignee if cat else "Duty Officer (Demo)",
-                is_simulated=True,
-                status="SIMULATED_CREATED",
-                summary=(
-                    f"Simulated mock work order for {state.get('subcategory')} at "
-                    f"{state.get('location')}. External contacts/webhooks NOT called."
-                ),
-                created_by="AI_SYSTEM_DEMO",
-            )
-        )
-        aud_id = _record_audit(
+        work_order_id, aud_id = issue_simulated_work_order(
             session,
             grievance_id=grievance_id,
+            department_id=str(state["department_id"]),
+            subcategory=state.get("subcategory"),
+            location=state.get("location"),
+            category=cat,
             actor_type="AI_SYSTEM_DEMO",
             actor_name="controlled-action-node",
+            created_by="AI_SYSTEM_DEMO",
             model_name=state.get("model_name"),
-            action="CREATE_MOCK_WORK_ORDER",
-            output_summary=f"Created simulated work order {work_order_id} (no external dispatch).",
             confidence=state.get("confidence"),
             policy_result=state.get("policy_decision"),
-            tool_name="create_mock_work_order",
-            tool_result=f"SUCCESS:{work_order_id}",
         )
-        audit_ids.append(aud_id)
-        dept_wo = session.get(DepartmentDirectory, str(state["department_id"]))
-        wh = dept_wo.mock_webhook_id if dept_wo else "MOCK-WEBHOOK"
-        _record_simulated_notification(
-            session,
-            grievance_id=grievance_id,
-            department=dept_wo,
-            message_summary=(
-                f"Simulated dispatch notice for {work_order_id} -> {wh}. "
-                "External email/webhook NOT contacted."
-            ),
-        )
+        if aud_id:
+            audit_ids.append(aud_id)
 
     row = session.get(Grievance, grievance_id)
     if row is not None:

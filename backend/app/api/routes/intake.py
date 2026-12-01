@@ -11,25 +11,36 @@ from sqlalchemy.orm import Session
 
 from backend.app.config import get_settings
 from backend.app.db.models import (
+    AuditLog,
     CategoryMaster,
     Grievance,
     GrievanceDuplicate,
     GrievanceHistory,
+    SlaPrediction,
     WorkOrder,
 )
 from backend.app.db.session import get_db
 from backend.app.graph.workflow import resume_or_submit_grievance, run_intake_draft_workflow
 from backend.app.schemas.grievance import (
+    CitizenStatusOut,
     DuplicateMatchOut,
     GrievanceOut,
     GrievanceSubmitRequest,
     PolicyReceiptOut,
     RetrievedCaseOut,
+    TimelineStepOut,
     WorkOrderOut,
 )
-from backend.app.schemas.intake import IntakeDraftRequest, IntakeDraftResponse
+from backend.app.schemas.intake import (
+    IntakeDraftRequest,
+    IntakeDraftResponse,
+    VoiceIntakeRequest,
+    VoiceIntakeResponse,
+)
 from backend.app.security.auth import ActorContext, get_actor_context
-from backend.app.services.redaction import redact_grievance_text, redact_location
+from backend.app.services.intake_llm import transcribe_voice_complaint
+from backend.app.services.redaction import REDACTED_TEXT, redact_grievance_text, redact_location
+from backend.app.services.sla import compute_category_sla
 
 router = APIRouter(prefix="/api", tags=["intake-and-grievances"])
 
@@ -229,6 +240,118 @@ def create_intake_draft(
 ) -> IntakeDraftResponse:
     """Create a structured grievance draft and pause for mandatory citizen confirmation."""
     return run_intake_draft_workflow(db, payload, settings=get_settings())
+
+
+@router.post("/intake/voice", response_model=VoiceIntakeResponse)
+def create_voice_intake_draft(
+    payload: VoiceIntakeRequest,
+    db: Session = Depends(get_db),
+) -> VoiceIntakeResponse:
+    """Transcribe voice complaint (mock or Gemini audio) and create a structured draft."""
+    cfg = get_settings()
+    transcribed_text, detected_lang, transcription_mode = transcribe_voice_complaint(
+        audio_base64=payload.audio_base64,
+        audio_filename=payload.audio_filename,
+        mime_type=payload.mime_type,
+        transcript_override=payload.transcript_override,
+        language=payload.language,
+        settings=cfg,
+    )
+    draft_req = IntakeDraftRequest(
+        complaint_text=transcribed_text,
+        language=detected_lang,
+        location_hint=payload.location_hint,
+        taluka_hint=payload.taluka_hint,
+        locality_hint=payload.locality_hint,
+        citizen_id=payload.citizen_id,
+    )
+    draft = run_intake_draft_workflow(db, draft_req, settings=cfg)
+    return VoiceIntakeResponse(
+        **draft.model_dump(),
+        transcribed_text=transcribed_text,
+        transcription_mode=transcription_mode,
+        audio_filename=payload.audio_filename,
+    )
+
+
+@router.get("/intake/status/{grievance_id}", response_model=CitizenStatusOut)
+def get_citizen_grievance_status(
+    grievance_id: str,
+    actor: ActorContext = Depends(get_actor_context),
+    db: Session = Depends(get_db),
+) -> CitizenStatusOut:
+    """Return citizen-facing status, SLA countdown, work orders, and audit timeline."""
+    row = db.get(Grievance, grievance_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"Grievance {grievance_id} not found.")
+
+    role = actor.role.strip().lower()
+    is_protected = row.sensitive or row.identity_hiding
+    is_privileged = role in {"officer", "admin", "citizen_owner", "owner"} or (
+        actor.user_id == row.citizen_id and actor.user_id != "demo-user"
+    )
+    redacted = bool(is_protected and not is_privileged)
+
+    wos = db.scalars(
+        select(WorkOrder).where(WorkOrder.grievance_id == grievance_id)
+    ).all()
+    sla_row = db.scalars(
+        select(SlaPrediction)
+        .where(SlaPrediction.grievance_id == grievance_id)
+        .order_by(SlaPrediction.computed_at.desc())
+    ).first()
+
+    due_date = sla_row.due_date if sla_row else row.due_date
+    remaining_days = sla_row.remaining_days if sla_row else None
+    sla_risk = sla_row.sla_risk if sla_row else row.sla_risk
+    sla_days = sla_row.sla_days if sla_row else row.sla_days
+    if due_date is None and row.category_id:
+        computed = compute_category_sla(
+            db,
+            category_id=row.category_id,
+            submission_date=row.submission_date or datetime.now(UTC),
+            fallback_sla_days=int(row.sla_days or 5),
+        )
+        sla_days = computed["sla_days"]
+        due_date = computed["due_date"]
+        remaining_days = computed["remaining_days"]
+        sla_risk = computed["sla_risk"]
+
+    events = db.scalars(
+        select(AuditLog)
+        .where(AuditLog.grievance_id == grievance_id)
+        .order_by(AuditLog.timestamp.asc())
+    ).all()
+    timeline = [
+        TimelineStepOut(
+            event_id=e.event_id,
+            action=e.action,
+            actor_type=e.actor_type,
+            summary=REDACTED_TEXT if redacted else e.output_summary,
+            policy_result=e.policy_result,
+            timestamp=e.timestamp,
+        )
+        for e in events
+    ]
+
+    return CitizenStatusOut(
+        grievance_id=row.grievance_id,
+        status=row.status,
+        category_id=row.category_id,
+        subcategory=row.subcategory,
+        department_id=row.department_id,
+        department_assigned=row.department_assigned,
+        human_review_required=row.human_review_required,
+        work_order_created=row.work_order_created,
+        work_order_ids=[w.work_order_id for w in wos],
+        sla_days=sla_days,
+        sla_risk=sla_risk,
+        due_date=due_date,
+        remaining_days=remaining_days,
+        estimated_resolution_date=due_date,
+        redacted_for_viewer=redacted,
+        timeline=timeline,
+    )
 
 
 @router.post("/grievances", response_model=GrievanceOut)

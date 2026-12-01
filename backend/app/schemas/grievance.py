@@ -183,3 +183,54 @@ class IncidentClusterOut(BaseModel):
     max_duplicate_score: float
     highest_alert_level: str
     note: str = "Root incident grouping preserves every grievance ID independently; no merge."
+
+
+class TimelineStepOut(BaseModel):
+    """Single chronological event shown on citizen grievance status tracking."""
+
+    event_id: str
+    action: str
+    actor_type: str
+    summary: str
+    policy_result: str | None = None
+    timestamp: datetime
+
+
+class CitizenStatusOut(BaseModel):
+    """Citizen-facing grievance progress, SLA estimate, and audit timeline."""
+
+    grievance_id: str
+    status: str
+    category_id: str | None = None
+    subcategory: str | None = None
+    department_id: str | None = None
+    department_assigned: str | None = None
+    human_review_required: bool
+    work_order_created: bool
+    work_order_ids: list[str] = Field(default_factory=list)
+    sla_days: int | None = None
+    sla_risk: str | None = None
+    due_date: datetime | None = None
+    remaining_days: float | None = None
+    estimated_resolution_date: datetime | None = None
+    redacted_for_viewer: bool = False
+    timeline: list[TimelineStepOut] = Field(default_factory=list)
+
+
+class OperationsMetricsOut(BaseModel):
+    """Operational KPI summary across live intake, SLA, duplicates, and LLM resilience."""
+
+    total_grievances: int
+    intake_last_24h: int
+    auto_routed_count: int
+    auto_routed_pct: float
+    human_review_pending: int
+    sla_breach_count: int
+    sla_breach_rate_pct: float
+    duplicate_flagged_count: int
+    duplicate_rate_pct: float
+    work_orders_created: int
+    top_categories: list[dict[str, Any]] = Field(default_factory=list)
+    circuit_breaker: str
+    llm_mode: str
+    sla_monitor_running: bool
