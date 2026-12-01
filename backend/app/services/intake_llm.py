@@ -440,58 +440,64 @@ def run_structured_intake(
             f"Location hint: {location_hint or locality_hint or taluka_hint or 'None'}\n"
             f"Complaint: {complaint_text}"
         )
-        try:
-            llm: BaseChatModel
-            if mode == "gemini":
-                from langchain_google_genai import ChatGoogleGenerativeAI
 
-                llm = ChatGoogleGenerativeAI(
-                    model=cfg.gemini_model,
-                    google_api_key=cfg.google_api_key,
-                    temperature=0,
-                )
-                model_name = cfg.gemini_model
-            else:
-                from langchain_openai import ChatOpenAI
+        # Dual-model failover: try primary (Gemini/OpenAI) → secondary → local
+        providers = _build_provider_chain(cfg, mode)
+        for provider_mode, provider_model in providers:
+            try:
+                llm: BaseChatModel
+                if provider_mode == "gemini":
+                    from langchain_google_genai import ChatGoogleGenerativeAI
 
-                llm = ChatOpenAI(
-                    model=cfg.openai_model,
-                    api_key=SecretStr(cfg.openai_api_key),
-                    temperature=0,
-                )
-                model_name = cfg.openai_model
+                    llm = ChatGoogleGenerativeAI(
+                        model=provider_model,
+                        google_api_key=cfg.google_api_key,
+                        temperature=0,
+                    )
+                else:
+                    from langchain_openai import ChatOpenAI
 
-            structured = llm.with_structured_output(IntakeExtractionOutput)
-            result = structured.invoke(
-                [SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)]
-            )
-            if isinstance(result, IntakeExtractionOutput):
-                # Enforce DB-only category ID even on LLM output
-                valid_ids = {c.category_id for c in categories}
-                if result.category_id not in valid_ids:
-                    result.category_id = None
-                    result.confidence = min(float(result.confidence or 0.5), 0.55)
-                location_map = _known_locations(session)
-                tal, loc, fmt = _extract_location(
-                    complaint_text,
-                    location_map,
-                    location_hint or result.location,
-                    taluka_hint or result.taluka,
-                    locality_hint or result.locality,
+                    llm = ChatOpenAI(
+                        model=provider_model,
+                        api_key=SecretStr(cfg.openai_api_key),
+                        temperature=0,
+                    )
+
+                structured = llm.with_structured_output(IntakeExtractionOutput)
+                result = structured.invoke(
+                    [SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)]
                 )
-                result.taluka = tal or result.taluka
-                result.locality = loc or result.locality
-                result.location = fmt or result.location
-                prompt_tokens = max(80, len(system_prompt.split()) + len(user_prompt.split()))
-                return result, IntakeMetadata(
-                    llm_mode=mode,
-                    model_name=model_name,
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=85,
-                    total_tokens=prompt_tokens + 85,
+                if isinstance(result, IntakeExtractionOutput):
+                    valid_ids = {c.category_id for c in categories}
+                    if result.category_id not in valid_ids:
+                        result.category_id = None
+                        result.confidence = min(float(result.confidence or 0.5), 0.55)
+                    location_map = _known_locations(session)
+                    tal, loc, fmt = _extract_location(
+                        complaint_text,
+                        location_map,
+                        location_hint or result.location,
+                        taluka_hint or result.taluka,
+                        locality_hint or result.locality,
+                    )
+                    result.taluka = tal or result.taluka
+                    result.locality = loc or result.locality
+                    result.location = fmt or result.location
+                    prompt_tokens = max(
+                        80, len(system_prompt.split()) + len(user_prompt.split())
+                    )
+                    return result, IntakeMetadata(
+                        llm_mode=provider_mode,
+                        model_name=provider_model,
+                        prompt_tokens=prompt_tokens,
+                        completion_tokens=85,
+                        total_tokens=prompt_tokens + 85,
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "LLM provider %s (%s) failed, trying next (%s)",
+                    provider_mode, provider_model, exc,
                 )
-        except Exception as exc:
-            logger.warning("External LLM structured intake fell back to local extractor (%s)", exc)
 
     return _fallback_extract(
         session,
@@ -500,3 +506,23 @@ def run_structured_intake(
         taluka_hint=taluka_hint,
         locality_hint=locality_hint,
     )
+
+
+def _build_provider_chain(
+    cfg: Settings, primary_mode: str
+) -> list[tuple[str, str]]:
+    """Build ordered list of (mode, model) pairs for dual-model failover.
+
+    Primary provider is tried first; if the secondary provider has a valid
+    API key it is added as fallback before the local deterministic extractor.
+    """
+    chain: list[tuple[str, str]] = []
+    if primary_mode == "gemini":
+        chain.append(("gemini", cfg.gemini_model))
+        if cfg.openai_api_key.strip():
+            chain.append(("openai", cfg.openai_model))
+    else:
+        chain.append(("openai", cfg.openai_model))
+        if cfg.google_api_key.strip():
+            chain.append(("gemini", cfg.gemini_model))
+    return chain
