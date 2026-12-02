@@ -233,20 +233,24 @@ class TraceSession:
             except Exception as exc:
                 logger.warning("Langfuse OTEL observation skipped (%s)", exc)
 
-        self.flush()
+        self.flush(remote=False)
         return span_entry
 
-    def flush(self) -> None:
-        """Persist trace JSON locally and flush Langfuse client if configured."""
+    def flush(self, *, remote: bool = True) -> None:
+        """Persist trace JSON locally and optionally flush Langfuse OTel client."""
         payload = self.to_dict()
         trace_file = self._traces_dir() / f"{self.trace_id}.json"
         trace_file.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
 
-        if self._lf_client is not None and hasattr(self._lf_client, "flush"):
+        if remote and self._lf_client is not None and hasattr(self._lf_client, "flush"):
             try:
                 self._lf_client.flush()
             except Exception as exc:
                 logger.warning("Langfuse flush skipped (%s)", exc)
+
+    def finish(self) -> None:
+        """Flush both local JSON trace and remote Langfuse OTel spans once at workflow end."""
+        self.flush(remote=True)
 
     def to_dict(self) -> dict[str, Any]:
         return {

@@ -30,9 +30,14 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
 
     database_url: str = ""
-    supabase_url: str = ""
-    supabase_anon_key: str = ""
-    supabase_service_role_key: str = ""
+    database_direct_url: str = ""
+
+    # Generic JWT / JWKS authentication (supports Neon Auth / OIDC / HMAC secrets)
+    jwt_secret: str = ""
+    jwt_jwks_url: str = ""
+    jwt_issuer: str = ""
+    jwt_audience: str = ""
+    # Legacy alias kept solely so existing test harnesses setting SUPABASE_JWT_SECRET keep working
     supabase_jwt_secret: str = ""
 
     llm_provider: str = "auto"
@@ -68,8 +73,24 @@ class Settings(BaseSettings):
         return f"sqlite:///{db_file.as_posix()}"
 
     @property
+    def resolved_direct_database_url(self) -> str:
+        """Direct non-pooler Postgres URL for Alembic DDL and schema setup."""
+        if self.database_direct_url.strip():
+            return self.database_direct_url.strip()
+        return self.resolved_database_url
+
+    @property
+    def resolved_jwt_secret(self) -> str:
+        """Return configured JWT HMAC secret (preferring JWT_SECRET over legacy alias)."""
+        return self.jwt_secret.strip() or self.supabase_jwt_secret.strip()
+
+    @property
     def is_postgres(self) -> bool:
         return self.resolved_database_url.startswith("postgresql")
+
+    @property
+    def is_neon_pooler(self) -> bool:
+        return self.is_postgres and "-pooler" in self.resolved_database_url
 
     @property
     def cors_origin_list(self) -> list[str]:

@@ -1,13 +1,17 @@
-"""Supabase JWT authentication with controlled local demo-role fallback."""
+"""Generic JWT / JWKS authentication with controlled local demo-role fallback."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 
 import jwt
 from fastapi import Header, HTTPException
+from jwt import PyJWKClient
 
 from backend.app.config import Settings, get_settings
+
+DEMO_ONLY_ROLES = {"citizen", "officer", "officer_basic", "admin"}
 
 
 @dataclass(frozen=True)
@@ -19,6 +23,53 @@ class ActorContext:
     auth_mode: str
 
 
+@lru_cache(maxsize=4)
+def _get_jwks_client(jwks_url: str) -> PyJWKClient:
+    return PyJWKClient(jwks_url, cache_keys=True)
+
+
+def _decode_jwt_claims(token: str, cfg: Settings) -> dict[str, object]:
+    jwks_url = cfg.jwt_jwks_url.strip()
+    secret = cfg.resolved_jwt_secret
+    verify_opts: dict[str, object] = {"verify_aud": bool(cfg.jwt_audience.strip())}
+    decode_kwargs: dict[str, object] = {"options": verify_opts}
+    if cfg.jwt_audience.strip():
+        decode_kwargs["audience"] = cfg.jwt_audience.strip()
+    if cfg.jwt_issuer.strip():
+        decode_kwargs["issuer"] = cfg.jwt_issuer.strip()
+
+    if jwks_url:
+        try:
+            signing_key = _get_jwks_client(jwks_url).get_signing_key_from_jwt(token)
+            return dict(
+                jwt.decode(
+                    token,
+                    signing_key.key,
+                    algorithms=["RS256", "ES256", "EdDSA"],
+                    **decode_kwargs,  # type: ignore[arg-type]
+                )
+            )
+        except jwt.PyJWTError as exc:
+            raise HTTPException(status_code=401, detail=f"Invalid JWT token: {exc}") from exc
+
+    if not secret:
+        raise HTTPException(
+            status_code=401,
+            detail="Bearer token provided but JWT_SECRET / JWT_JWKS_URL is not configured.",
+        )
+    try:
+        return dict(
+            jwt.decode(
+                token,
+                secret,
+                algorithms=["HS256"],
+                **decode_kwargs,  # type: ignore[arg-type]
+            )
+        )
+    except jwt.PyJWTError as exc:
+        raise HTTPException(status_code=401, detail=f"Invalid JWT token: {exc}") from exc
+
+
 def resolve_actor_context(
     *,
     authorization: str | None = None,
@@ -26,27 +77,12 @@ def resolve_actor_context(
     x_demo_actor: str = "demo-user",
     settings: Settings | None = None,
 ) -> ActorContext:
-    """Resolve authenticated identity from Supabase JWT or controlled demo headers."""
+    """Resolve authenticated identity from JWT / JWKS or controlled demo headers."""
     cfg = settings or get_settings()
 
     if authorization and authorization.strip().lower().startswith("bearer "):
         token = authorization.strip()[7:].strip()
-        secret = cfg.supabase_jwt_secret.strip()
-        if not secret:
-            raise HTTPException(
-                status_code=401,
-                detail="Bearer token provided but SUPABASE_JWT_SECRET is not configured.",
-            )
-        try:
-            claims = jwt.decode(
-                token,
-                secret,
-                algorithms=["HS256"],
-                options={"verify_aud": False},
-            )
-        except jwt.PyJWTError as exc:
-            raise HTTPException(status_code=401, detail=f"Invalid JWT token: {exc}") from exc
-
+        claims = _decode_jwt_claims(token, cfg)
         app_meta = claims.get("app_metadata") or {}
         raw_role = (
             claims.get("user_role")
@@ -58,7 +94,7 @@ def resolve_actor_context(
         return ActorContext(
             user_id=sub,
             role=str(raw_role).strip().lower(),
-            auth_mode="supabase_jwt",
+            auth_mode="jwt",
         )
 
     if not cfg.demo_auth_enabled:
@@ -67,9 +103,12 @@ def resolve_actor_context(
             detail="Authentication required (DEMO_AUTH_ENABLED=false; provide Bearer JWT).",
         )
 
+    # Never allow header spoofing of privileged internal markers like citizen_owner / owner
+    requested_role = (x_demo_role.strip().lower() or "citizen")
+    normalized_role = requested_role if requested_role in DEMO_ONLY_ROLES else "citizen"
     return ActorContext(
         user_id=x_demo_actor.strip() or "demo-user",
-        role=x_demo_role.strip().lower() or "citizen",
+        role=normalized_role,
         auth_mode="demo_header",
     )
 
@@ -85,6 +124,27 @@ def get_actor_context(
         x_demo_role=x_demo_role,
         x_demo_actor=x_demo_actor,
     )
+
+
+def can_view_sensitive(
+    actor: ActorContext,
+    *,
+    citizen_id: str | None = None,
+    allow_basic: bool = False,
+) -> bool:
+    """Return True only for authorised officers/admins or JWT-verified grievance owners."""
+    role = actor.role.strip().lower()
+    if role in {"officer", "admin"}:
+        return True
+    if allow_basic and role == "officer_basic":
+        return True
+    if (
+        actor.auth_mode == "jwt"
+        and citizen_id
+        and actor.user_id == citizen_id
+    ):
+        return True
+    return False
 
 
 def require_roles(actor: ActorContext, *allowed_roles: str, detail: str | None = None) -> str:

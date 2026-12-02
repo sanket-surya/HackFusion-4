@@ -26,6 +26,8 @@ class ReviewQueueItemOut(BaseModel):
     category_id: str | None = None
     subcategory: str | None = None
     department_id: str | None = None
+    sentiment: str | None = None
+    affected_scope: str | None = None
     redacted_summary: str = ""
     policy_reason: str = ""
     sla_risk: str | None = None

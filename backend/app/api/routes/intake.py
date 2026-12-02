@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from backend.app.config import get_settings
@@ -37,7 +39,7 @@ from backend.app.schemas.intake import (
     VoiceIntakeRequest,
     VoiceIntakeResponse,
 )
-from backend.app.security.auth import ActorContext, get_actor_context
+from backend.app.security.auth import ActorContext, can_view_sensitive, get_actor_context
 from backend.app.services.intake_llm import transcribe_voice_complaint
 from backend.app.services.redaction import REDACTED_TEXT, redact_grievance_text, redact_location
 from backend.app.services.sla import compute_category_sla
@@ -46,13 +48,14 @@ router = APIRouter(prefix="/api", tags=["intake-and-grievances"])
 
 
 def _build_policy_receipt(
-    session: Session,
     row: Grievance,
     *,
+    cat: CategoryMaster | None,
+    hist_total: int,
+    hist_closed: int,
     redacted: bool,
     evidence_count: int,
 ) -> PolicyReceiptOut:
-    cat = session.get(CategoryMaster, row.category_id) if row.category_id else None
     rules_triggered = [row.policy_decision, f"CONFIDENCE_{row.confidence_level}"]
     if row.sensitive:
         rules_triggered.append("SENSITIVE_FLAG_HUMAN_REVIEW")
@@ -68,31 +71,9 @@ def _build_policy_receipt(
             "Precedent details withheld in public view for sensitive/identity-hidden protection."
         )
     else:
-        hist_count = 0
-        resolved_count = 0
-        if row.category_id:
-            hist_count = (
-                session.scalar(
-                    select(func.count())
-                    .select_from(GrievanceHistory)
-                    .where(GrievanceHistory.category_id == row.category_id)
-                )
-                or 0
-            )
-            resolved_count = (
-                session.scalar(
-                    select(func.count())
-                    .select_from(GrievanceHistory)
-                    .where(
-                        GrievanceHistory.category_id == row.category_id,
-                        GrievanceHistory.status == "Closed",
-                    )
-                )
-                or 0
-            )
         precedent_summary = (
-            f"Matched {evidence_count} supporting case(s); synthetic history holds {hist_count} "
-            f"record(s) in category {row.category_id or 'N/A'} ({resolved_count} closed). "
+            f"Matched {evidence_count} supporting case(s); synthetic history holds {hist_total} "
+            f"record(s) in category {row.category_id or 'N/A'} ({hist_closed} closed). "
             "Supporting evidence only, not a factual ruling."
         )
 
@@ -111,11 +92,15 @@ def _build_policy_receipt(
     )
 
 
-def _build_grievance_out(
-    session: Session,
+def _assemble_grievance_out(
     row: Grievance,
     *,
-    viewer_role: str = "citizen",
+    viewer_role: str,
+    cat: CategoryMaster | None,
+    dups: Sequence[GrievanceDuplicate],
+    wos: Sequence[WorkOrder],
+    hist_total: int,
+    hist_closed: int,
     retrieved_cases: list[dict[str, Any]] | None = None,
 ) -> GrievanceOut:
     role = viewer_role.strip().lower()
@@ -139,13 +124,6 @@ def _build_grievance_out(
         viewer_role=effective_role,
     )
 
-    dups = session.scalars(
-        select(GrievanceDuplicate).where(GrievanceDuplicate.new_grievance_id == row.grievance_id)
-    ).all()
-    wos = session.scalars(
-        select(WorkOrder).where(WorkOrder.grievance_id == row.grievance_id)
-    ).all()
-
     dup_outs = [
         DuplicateMatchOut(
             id=d.id,
@@ -160,10 +138,10 @@ def _build_grievance_out(
             review_status=d.review_status,
             note=d.note,
         )
-        for d in dups
+        for d in ([] if redacted else dups)
     ]
-    max_dup = max((d.duplicate_score for d in dup_outs), default=0.0)
-    evidence = [RetrievedCaseOut(**item) for item in (retrieved_cases or [])]
+    max_dup = 0.0 if redacted else max((d.duplicate_score for d in dup_outs), default=0.0)
+    evidence = [] if redacted else [RetrievedCaseOut(**item) for item in (retrieved_cases or [])]
     wo_outs = [
         WorkOrderOut(
             work_order_id=w.work_order_id,
@@ -172,7 +150,7 @@ def _build_grievance_out(
             assignee=w.assignee,
             is_simulated=w.is_simulated,
             status=w.status,
-            summary=w.summary,
+            summary=REDACTED_TEXT if redacted else w.summary,
             created_by=w.created_by,
             created_at=w.created_at,
         )
@@ -180,8 +158,10 @@ def _build_grievance_out(
     ]
 
     receipt = _build_policy_receipt(
-        session,
         row,
+        cat=cat,
+        hist_total=hist_total,
+        hist_closed=hist_closed,
         redacted=redacted,
         evidence_count=len(evidence) or len(row.retrieved_evidence_snapshot or []),
     )
@@ -230,6 +210,102 @@ def _build_grievance_out(
         duplicate_score=max_dup,
         work_orders=wo_outs,
         policy_receipt=receipt,
+    )
+
+
+def _build_grievance_out_batch(
+    session: Session,
+    rows: Sequence[Grievance],
+    *,
+    viewer_role: str = "citizen",
+) -> list[GrievanceOut]:
+    """Batch-build GrievanceOut responses without N+1 queries."""
+    if not rows:
+        return []
+    gids = {r.grievance_id for r in rows}
+    cat_ids = {r.category_id for r in rows if r.category_id}
+
+    cats_by_id = (
+        {
+            c.category_id: c
+            for c in session.scalars(
+                select(CategoryMaster).where(CategoryMaster.category_id.in_(cat_ids))
+            ).all()
+        }
+        if cat_ids
+        else {}
+    )
+    dups_by_gid: dict[str, list[GrievanceDuplicate]] = defaultdict(list)
+    for d in session.scalars(
+        select(GrievanceDuplicate).where(GrievanceDuplicate.new_grievance_id.in_(gids))
+    ).all():
+        dups_by_gid[d.new_grievance_id].append(d)
+
+    wos_by_gid: dict[str, list[WorkOrder]] = defaultdict(list)
+    for w in session.scalars(select(WorkOrder).where(WorkOrder.grievance_id.in_(gids))).all():
+        wos_by_gid[w.grievance_id].append(w)
+
+    hist_counts: dict[str, tuple[int, int]] = {}
+    if cat_ids:
+        for cid, total_c, closed_c in session.execute(
+            select(
+                GrievanceHistory.category_id,
+                func.count(GrievanceHistory.grievance_id),
+                func.sum(case((GrievanceHistory.status == "Closed", 1), else_=0)),
+            )
+            .where(GrievanceHistory.category_id.in_(cat_ids))
+            .group_by(GrievanceHistory.category_id)
+        ).all():
+            hist_counts[str(cid)] = (int(total_c or 0), int(closed_c or 0))
+
+    return [
+        _assemble_grievance_out(
+            r,
+            viewer_role=viewer_role,
+            cat=cats_by_id.get(r.category_id) if r.category_id else None,
+            dups=dups_by_gid[r.grievance_id],
+            wos=wos_by_gid[r.grievance_id],
+            hist_total=hist_counts.get(r.category_id or "", (0, 0))[0],
+            hist_closed=hist_counts.get(r.category_id or "", (0, 0))[1],
+        )
+        for r in rows
+    ]
+
+
+def _build_grievance_out(
+    session: Session,
+    row: Grievance,
+    *,
+    viewer_role: str = "citizen",
+    retrieved_cases: list[dict[str, Any]] | None = None,
+) -> GrievanceOut:
+    cat = session.get(CategoryMaster, row.category_id) if row.category_id else None
+    dups = session.scalars(
+        select(GrievanceDuplicate).where(GrievanceDuplicate.new_grievance_id == row.grievance_id)
+    ).all()
+    wos = session.scalars(
+        select(WorkOrder).where(WorkOrder.grievance_id == row.grievance_id)
+    ).all()
+    hist_total, hist_closed = (0, 0)
+    if row.category_id:
+        counts_row = session.execute(
+            select(
+                func.count(GrievanceHistory.grievance_id),
+                func.sum(case((GrievanceHistory.status == "Closed", 1), else_=0)),
+            ).where(GrievanceHistory.category_id == row.category_id)
+        ).one()
+        hist_total = int(counts_row[0] or 0)
+        hist_closed = int(counts_row[1] or 0)
+
+    return _assemble_grievance_out(
+        row,
+        viewer_role=viewer_role,
+        cat=cat,
+        dups=dups,
+        wos=wos,
+        hist_total=hist_total,
+        hist_closed=hist_closed,
+        retrieved_cases=retrieved_cases,
     )
 
 
@@ -285,12 +361,8 @@ def get_citizen_grievance_status(
     if row is None:
         raise HTTPException(status_code=404, detail=f"Grievance {grievance_id} not found.")
 
-    role = actor.role.strip().lower()
     is_protected = row.sensitive or row.identity_hiding
-    is_privileged = role in {"officer", "admin", "citizen_owner", "owner"} or (
-        actor.user_id == row.citizen_id and actor.user_id != "demo-user"
-    )
-    redacted = bool(is_protected and not is_privileged)
+    redacted = bool(is_protected and not can_view_sensitive(actor, citizen_id=row.citizen_id))
 
     wos = db.scalars(
         select(WorkOrder).where(WorkOrder.grievance_id == grievance_id)

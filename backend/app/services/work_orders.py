@@ -15,6 +15,7 @@ from backend.app.db.models import (
     WorkOrder,
 )
 from backend.app.services.audit import append_audit_event
+from backend.app.services.redaction import REDACTED_LOCATION
 
 
 def record_simulated_notification(
@@ -61,6 +62,8 @@ def issue_simulated_work_order(
     confidence: float | None = None,
     policy_result: str | None = None,
     grievance: Grievance | None = None,
+    sensitive: bool = False,
+    identity_hiding: bool = False,
 ) -> tuple[str, str]:
     """Create simulated WorkOrder, audit event, and notification without external dispatch."""
     existing = session.scalars(
@@ -68,6 +71,14 @@ def issue_simulated_work_order(
     ).first()
     if existing is not None:
         return existing.work_order_id, ""
+
+    is_protected = bool(
+        sensitive
+        or identity_hiding
+        or (grievance is not None and (grievance.sensitive or grievance.identity_hiding))
+    )
+    safe_sub = "protected sensitive case" if is_protected else (subcategory or "civic issue")
+    safe_loc = REDACTED_LOCATION if is_protected else (location or "reported locality")
 
     work_order_id = f"WO-SIM-{uuid4().hex[:10].upper()}"
     session.add(
@@ -79,8 +90,8 @@ def issue_simulated_work_order(
             is_simulated=True,
             status="SIMULATED_CREATED",
             summary=(
-                f"Simulated mock work order for {subcategory or 'civic issue'} at "
-                f"{location or 'reported locality'}. External contacts/webhooks NOT called."
+                f"Simulated mock work order for {safe_sub} at "
+                f"{safe_loc}. External contacts/webhooks NOT called."
             ),
             created_by=created_by,
         )

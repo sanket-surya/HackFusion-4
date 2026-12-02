@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
@@ -17,6 +18,7 @@ from backend.app.services.embeddings import (
     expand_and_normalize,
 )
 
+logger = logging.getLogger(__name__)
 TOKEN_RE = re.compile(r"[\w\u0900-\u097F]+", re.UNICODE)
 
 # Minimum prefix length for stem-like matching (e.g. "drain" matches "drainage")
@@ -122,6 +124,16 @@ def detect_duplicate_candidates(
         pre_filters.append(GrievanceEmbedding.locality.ilike(locality.strip()))
     if pre_filters:
         stmt = stmt.where(or_(*pre_filters))
+
+    dialect_name = session.bind.dialect.name if session.bind is not None else "sqlite"
+    if dialect_name == "postgresql":
+        try:
+            stmt = stmt.order_by(GrievanceEmbedding.embedding.cosine_distance(query_vec)).limit(
+                max(top_k * 12, 80)
+            )
+        except Exception as exc:
+            logger.debug("PostgreSQL duplicate cosine pre-filter skipped (%s)", exc)
+
     candidates = list(session.scalars(stmt).all())
 
     matches: list[dict[str, object]] = []
@@ -171,3 +183,31 @@ def detect_duplicate_candidates(
     top_matches = matches[:top_k]
     max_score = max((float(m["duplicate_score"]) for m in top_matches), default=0.0)  # type: ignore[arg-type]
     return top_matches, max_score
+
+
+def detect_cluster_surge(
+    session: Session,
+    *,
+    matches: list[dict[str, object]],
+    category_id: str | None,
+    locality: str | None,
+    submission_date: datetime,
+    surge_threshold: int = 3,
+) -> tuple[bool, int]:
+    """Detect chronic recurring grievance surge (>=3 recent related cases in 30 days)."""
+    related_count = sum(
+        1 for m in matches if m.get("alert_level") in {"PROBABLE_DUPLICATE", "POSSIBLE_RELATED"}
+    )
+    if not category_id or not locality:
+        return related_count >= surge_threshold, related_count
+
+    cutoff = submission_date.date() - timedelta(days=30)
+    recent_embeddings = session.scalars(
+        select(GrievanceEmbedding.grievance_id).where(
+            GrievanceEmbedding.category_id == category_id,
+            GrievanceEmbedding.locality.ilike(locality.strip()),
+            GrievanceEmbedding.submission_date >= cutoff,
+        )
+    ).all()
+    total_recent = max(related_count, len(set(recent_embeddings)))
+    return total_recent >= surge_threshold, total_recent

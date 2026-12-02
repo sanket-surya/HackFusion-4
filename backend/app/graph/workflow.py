@@ -1,4 +1,4 @@
-"""LangGraph StateGraph compilation with persisted checkpoints & confirmation pause."""
+"""Unified LangGraph StateGraph with SQL-backed interrupt()/Command(resume=...) HITL."""
 
 from __future__ import annotations
 
@@ -7,49 +7,44 @@ from typing import Any
 from uuid import uuid4
 
 from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend.app.config import Settings, get_settings
-from backend.app.db.models import CategoryMaster, DepartmentDirectory, GraphCheckpoint, Grievance
+from backend.app.db.checkpointer import SqlAlchemyCheckpointSaver
+from backend.app.db.models import CategoryMaster, DepartmentDirectory, Grievance
 from backend.app.graph.nodes import (
     action_node,
     citizen_confirmation_node,
     duplicate_detection_node,
     human_review_node,
     intake_node,
+    persist_and_finalize_node,
     policy_gate_node,
     retrieval_node,
-    route_after_duplicate,
-    route_after_policy,
+    route_after_enrichment,
     routing_node,
-    serialize_state_for_checkpoint,
     sla_prediction_node,
     structured_validation_node,
 )
 from backend.app.graph.state import GrievanceState
 from backend.app.observability.langfuse_client import TraceSession
+from backend.app.policy.confidence import confidence_explanation
 from backend.app.schemas.grievance import GrievanceSubmitRequest
 from backend.app.schemas.intake import IntakeDraftRequest, IntakeDraftResponse
-from backend.app.services.intake_llm import extract_location_components
 
 
-def build_draft_graph(session: Session, settings: Settings | None = None) -> Any:
-    """Build Stage 1 graph: intake -> structured_validation -> END (pause for confirmation)."""
+def build_grievance_graph(
+    session: Session,
+    settings: Settings | None = None,
+    *,
+    checkpointer: SqlAlchemyCheckpointSaver | None = None,
+) -> Any:
+    """Compile the single unified LangGraph workflow with native interrupt() pause/resume."""
+    saver = checkpointer or SqlAlchemyCheckpointSaver(session)
     builder = StateGraph(GrievanceState)
     builder.add_node("intake_node", lambda s: intake_node(s, session, settings))
-    builder.add_node(
-        "structured_validation_node", lambda s: structured_validation_node(s, session, settings)
-    )
-    builder.add_edge(START, "intake_node")
-    builder.add_edge("intake_node", "structured_validation_node")
-    builder.add_edge("structured_validation_node", END)
-    return builder.compile()
-
-
-def build_submission_graph(session: Session, settings: Settings | None = None) -> Any:
-    """Build full post-confirmation LangGraph workflow matching the master architecture."""
-    builder = StateGraph(GrievanceState)
     builder.add_node(
         "structured_validation_node", lambda s: structured_validation_node(s, session, settings)
     )
@@ -57,83 +52,83 @@ def build_submission_graph(session: Session, settings: Settings | None = None) -
         "citizen_confirmation", lambda s: citizen_confirmation_node(s, session, settings)
     )
     builder.add_node("policy_gate_node", lambda s: policy_gate_node(s, session, settings))
-    builder.add_node("human_review_node", lambda s: human_review_node(s, session, settings))
     builder.add_node("retrieval_node", lambda s: retrieval_node(s, session, settings))
     builder.add_node(
         "duplicate_detection_node", lambda s: duplicate_detection_node(s, session, settings)
     )
     builder.add_node("sla_prediction_node", lambda s: sla_prediction_node(s, session, settings))
+    builder.add_node("human_review_node", lambda s: human_review_node(s, session, settings))
     builder.add_node("routing_node", lambda s: routing_node(s, session, settings))
     builder.add_node("action_node", lambda s: action_node(s, session, settings))
+    builder.add_node(
+        "persist_and_finalize_node", lambda s: persist_and_finalize_node(s, session, settings)
+    )
 
-    builder.add_edge(START, "structured_validation_node")
+    builder.add_edge(START, "intake_node")
+    builder.add_edge("intake_node", "structured_validation_node")
     builder.add_edge("structured_validation_node", "citizen_confirmation")
     builder.add_edge("citizen_confirmation", "policy_gate_node")
-    builder.add_conditional_edges(
-        "policy_gate_node",
-        route_after_policy,
-        {
-            "human_review_node": "human_review_node",
-            "retrieval_node": "retrieval_node",
-        },
-    )
-    builder.add_edge("human_review_node", END)
+    builder.add_edge("policy_gate_node", "retrieval_node")
     builder.add_edge("retrieval_node", "duplicate_detection_node")
+    builder.add_edge("duplicate_detection_node", "sla_prediction_node")
     builder.add_conditional_edges(
-        "duplicate_detection_node",
-        route_after_duplicate,
+        "sla_prediction_node",
+        route_after_enrichment,
         {
             "human_review_node": "human_review_node",
-            "sla_prediction_node": "sla_prediction_node",
+            "routing_node": "routing_node",
         },
     )
-    builder.add_edge("sla_prediction_node", "routing_node")
     builder.add_edge("routing_node", "action_node")
-    builder.add_edge("action_node", END)
-    return builder.compile()
+    builder.add_edge("human_review_node", "persist_and_finalize_node")
+    builder.add_edge("action_node", "persist_and_finalize_node")
+    builder.add_edge("persist_and_finalize_node", END)
+    return builder.compile(checkpointer=saver)
 
 
-def _save_checkpoint(
-    session: Session,
-    *,
-    thread_id: str,
-    checkpoint_id: str,
-    state: GrievanceState,
-    pending_interrupt: str | None,
-) -> None:
-    """Upsert a graph checkpoint using modern SQLAlchemy 2.0 select() style."""
-    existing = session.scalars(
-        select(GraphCheckpoint).where(
-            GraphCheckpoint.thread_id == thread_id,
-            GraphCheckpoint.checkpoint_ns == "",
-            GraphCheckpoint.checkpoint_id == checkpoint_id,
-        )
-    ).one_or_none()
-    payload = serialize_state_for_checkpoint(state)
-    if existing is None:
-        session.add(
-            GraphCheckpoint(
-                thread_id=thread_id,
-                checkpoint_ns="",
-                checkpoint_id=checkpoint_id,
-                state_json=payload,
-                pending_interrupt=pending_interrupt,
-            )
-        )
-    else:
-        existing.state_json = payload
-        existing.pending_interrupt = pending_interrupt
-    session.commit()
-
-
-def _load_latest_checkpoint(session: Session, thread_id: str) -> GraphCheckpoint | None:
-    """Load most recent checkpoint using modern SQLAlchemy 2.0 select() style."""
-    return session.scalars(
-        select(GraphCheckpoint)
-        .where(GraphCheckpoint.thread_id == thread_id)
-        .order_by(GraphCheckpoint.updated_at.desc())
-        .limit(1)
-    ).first()
+def _grievance_row_to_state(session: Session, row: Grievance) -> GrievanceState:
+    return {
+        "thread_id": row.thread_id or "",
+        "grievance_id": row.grievance_id,
+        "citizen_id": row.citizen_id,
+        "original_text": row.original_text,
+        "language": row.language,
+        "description": row.description,
+        "category_id": row.category_id,
+        "subcategory": row.subcategory,
+        "department_id": row.department_id,
+        "taluka": row.taluka,
+        "locality": row.locality,
+        "location": row.location,
+        "urgency": row.urgency,
+        "priority": row.priority,
+        "sentiment": row.sentiment,
+        "affected_scope": row.affected_scope,
+        "confidence": row.confidence,
+        "confidence_level": row.confidence_level,
+        "missing_information": list(row.missing_information or []),
+        "sensitive": row.sensitive,
+        "identity_hiding": row.identity_hiding,
+        "auto_resolution_allowed": row.auto_resolution_allowed,
+        "policy_decision": row.policy_decision,
+        "policy_reason": row.policy_reason,
+        "human_review_required": row.human_review_required,
+        "citizen_confirmed": row.citizen_confirmed,
+        "disputed": row.disputed,
+        "department_assigned": row.department_assigned,
+        "work_order_created": row.work_order_created,
+        "sla_days": row.sla_days,
+        "submission_date": (row.submission_date or datetime.now(UTC)).isoformat(),
+        "due_date": row.due_date.isoformat() if row.due_date else None,
+        "sla_risk": row.sla_risk,
+        "status": row.status,
+        "audit_event_ids": list(row.audit_event_ids or []),
+        "retrieved_cases": [],
+        "trace_id": row.trace_id or "",
+        "errors": [],
+        "possible_duplicates": [],
+        "duplicate_score": 0.0,
+    }
 
 
 def run_intake_draft_workflow(
@@ -142,7 +137,7 @@ def run_intake_draft_workflow(
     *,
     settings: Settings | None = None,
 ) -> IntakeDraftResponse:
-    """Execute intake + structured validation and pause for citizen confirmation."""
+    """Execute Stage 1 intake + validation and pause via interrupt() for citizen confirmation."""
     cfg = settings or get_settings()
     thread_id = f"thr-{uuid4().hex[:12]}"
     grievance_id = f"GRV-LIVE-{uuid4().hex[:8].upper()}"
@@ -173,18 +168,19 @@ def run_intake_draft_workflow(
     initial_state["trace_id"] = trace_session.trace_id
     callbacks = trace_session.langchain_callbacks()
 
-    graph = build_draft_graph(session, cfg)
-    out_state: GrievanceState = graph.invoke(
-        initial_state,
-        config={"callbacks": callbacks, "run_name": "grievance_intake_draft"} if callbacks else {},
-    )
-    _save_checkpoint(
-        session,
-        thread_id=thread_id,
-        checkpoint_id="draft_awaiting_confirmation",
-        state=out_state,
-        pending_interrupt="citizen_confirmation",
-    )
+    graph = build_grievance_graph(session, cfg)
+    config: dict[str, Any] = {
+        "configurable": {"thread_id": thread_id},
+        "run_name": "grievance_intake_draft",
+    }
+    if callbacks:
+        config["callbacks"] = callbacks
+
+    graph.invoke(initial_state, config=config)
+    session.commit()
+
+    snap = graph.get_state(config)
+    out_state: GrievanceState = dict(snap.values)  # type: ignore[assignment]
 
     cat = (
         session.get(CategoryMaster, out_state["category_id"])
@@ -212,8 +208,6 @@ def run_intake_draft_workflow(
             "Eligible for controlled routine evaluation after citizen confirmation "
             "and policy checks."
         )
-
-    from backend.app.policy.confidence import confidence_explanation
 
     conf_level = out_state.get("confidence_level", "INVALID")
     return IntakeDraftResponse(
@@ -254,49 +248,24 @@ def resume_or_submit_grievance(
     *,
     settings: Settings | None = None,
 ) -> GrievanceState:
-    """Resume a paused draft checkpoint (or run intake first) and finish the LangGraph workflow."""
+    """Resume interrupted draft via Command(resume=...) or run intake first, then finish."""
     cfg = settings or get_settings()
-    checkpoint = _load_latest_checkpoint(session, request.thread_id) if request.thread_id else None
+    thread_id = request.thread_id
 
-    if checkpoint is not None:
-        if (
-            checkpoint.checkpoint_id == "completed"
-            and checkpoint.pending_interrupt is None
-            and checkpoint.state_json.get("grievance_id")
-            and session.get(Grievance, str(checkpoint.state_json["grievance_id"])) is not None
-        ):
+    saver = SqlAlchemyCheckpointSaver(session)
+    if thread_id:
+        existing_row = session.scalars(
+            select(Grievance).where(Grievance.thread_id == thread_id)
+        ).first()
+        if existing_row is not None:
             # Idempotency guard: prevent duplicate work orders, SLAs, or alerts on retry
-            return dict(checkpoint.state_json)  # type: ignore[return-value]
-        base_state: GrievanceState = dict(checkpoint.state_json)  # type: ignore[assignment]
-        if request.description:
-            base_state["description"] = request.description
-        if request.category_id:
-            base_state["category_id"] = request.category_id
-        if request.subcategory:
-            base_state["subcategory"] = request.subcategory
-        if request.location is not None:
-            base_state["location"] = request.location
-            if request.taluka is None and request.locality is None:
-                parsed_tal, parsed_loc, parsed_fmt = extract_location_components(
-                    session, request.location
-                )
-                if parsed_tal is not None:
-                    base_state["taluka"] = parsed_tal
-                if parsed_loc is not None:
-                    base_state["locality"] = parsed_loc
-                if parsed_fmt is not None:
-                    base_state["location"] = parsed_fmt
-        if request.taluka is not None:
-            base_state["taluka"] = request.taluka
-        if request.locality is not None:
-            base_state["locality"] = request.locality
-        if request.urgency:
-            base_state["urgency"] = request.urgency
-        base_state["citizen_confirmed"] = bool(request.citizen_confirmed)
-        base_state["disputed"] = bool(request.disputed)
-        if "confidence_override" in request.model_fields_set:
-            base_state["confidence_override"] = request.confidence_override
-    else:
+            completed_graph = build_grievance_graph(session, cfg, checkpointer=saver)
+            prev_snap = completed_graph.get_state({"configurable": {"thread_id": thread_id}})
+            if prev_snap and prev_snap.values and prev_snap.values.get("grievance_id"):
+                return dict(prev_snap.values)  # type: ignore[return-value]
+            return _grievance_row_to_state(session, existing_row)
+
+    if not thread_id:
         if not request.original_text:
             raise ValueError("Either a valid thread_id or original_text must be provided.")
         draft_req = IntakeDraftRequest(
@@ -308,40 +277,47 @@ def resume_or_submit_grievance(
             citizen_id=request.citizen_id,
         )
         draft_resp = run_intake_draft_workflow(session, draft_req, settings=cfg)
-        ckpt2 = _load_latest_checkpoint(session, draft_resp.thread_id)
-        base_state = dict(ckpt2.state_json) if ckpt2 else {}  # type: ignore[assignment]
-        if request.category_id:
-            base_state["category_id"] = request.category_id
-        if request.description:
-            base_state["description"] = request.description
-        if request.location is not None:
-            base_state["location"] = request.location
-        base_state["citizen_confirmed"] = bool(request.citizen_confirmed)
-        base_state["disputed"] = bool(request.disputed)
-        if "confidence_override" in request.model_fields_set:
-            base_state["confidence_override"] = request.confidence_override
+        thread_id = draft_resp.thread_id
 
+    graph = build_grievance_graph(session, cfg, checkpointer=saver)
+    config: dict[str, Any] = {
+        "configurable": {"thread_id": thread_id},
+        "run_name": "grievance_policy_submission",
+    }
+    snap = graph.get_state(config)
+    if not snap or not snap.values:
+        raise ValueError(f"No draft checkpoint found for thread_id={thread_id!r}.")
+
+    grievance_id = str(snap.values["grievance_id"])
     trace_session = TraceSession.load_or_create(
-        grievance_id=base_state["grievance_id"],
-        trace_id=base_state.get("trace_id"),
+        grievance_id=grievance_id,
+        trace_id=snap.values.get("trace_id"),
         settings=cfg,
     )
     callbacks = trace_session.langchain_callbacks()
+    if callbacks:
+        config["callbacks"] = callbacks
 
-    graph = build_submission_graph(session, cfg)
-    final_state: GrievanceState = graph.invoke(
-        base_state,
-        config=(
-            {"callbacks": callbacks, "run_name": "grievance_policy_submission"}
-            if callbacks
-            else {}
-        ),
-    )
-    _save_checkpoint(
-        session,
-        thread_id=final_state["thread_id"],
-        checkpoint_id="completed",
-        state=final_state,
-        pending_interrupt=None,
-    )
+    resume_payload: dict[str, Any] = {
+        "citizen_confirmed": bool(request.citizen_confirmed),
+        "disputed": bool(request.disputed),
+    }
+    if request.description:
+        resume_payload["description"] = request.description
+    if request.category_id:
+        resume_payload["category_id"] = request.category_id
+    if request.subcategory:
+        resume_payload["subcategory"] = request.subcategory
+    if request.location is not None:
+        resume_payload["location"] = request.location
+    if request.taluka is not None:
+        resume_payload["taluka"] = request.taluka
+    if request.locality is not None:
+        resume_payload["locality"] = request.locality
+    if request.urgency:
+        resume_payload["urgency"] = request.urgency
+    if "confidence_override" in request.model_fields_set:
+        resume_payload["confidence_override"] = request.confidence_override
+
+    final_state: GrievanceState = graph.invoke(Command(resume=resume_payload), config=config)
     return final_state

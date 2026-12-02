@@ -139,12 +139,30 @@ class CircuitBreaker:
 
 
 # ---------------------------------------------------------------------------
-# Process-wide singleton
+# Process-wide breaker registry (per-provider + default singleton)
 # ---------------------------------------------------------------------------
 
+_REGISTRY_LOCK = threading.Lock()
 _LLM_BREAKER = CircuitBreaker(failure_threshold=3, recovery_timeout_s=60.0, name="llm")
+_BREAKERS: dict[str, CircuitBreaker] = {"llm": _LLM_BREAKER}
 
 
-def get_circuit_breaker() -> CircuitBreaker:
-    """Return the process-wide LLM circuit breaker singleton."""
-    return _LLM_BREAKER
+def get_circuit_breaker(name: str = "llm") -> CircuitBreaker:
+    """Return a named circuit breaker singleton (default: process-wide 'llm')."""
+    key = name.strip().lower() or "llm"
+    with _REGISTRY_LOCK:
+        if key not in _BREAKERS:
+            _BREAKERS[key] = CircuitBreaker(
+                failure_threshold=3, recovery_timeout_s=60.0, name=key
+            )
+        return _BREAKERS[key]
+
+
+def get_all_breaker_states() -> dict[str, dict[str, object]]:
+    """Return current state and failure count for every registered circuit breaker."""
+    with _REGISTRY_LOCK:
+        breakers = list(_BREAKERS.items())
+    return {
+        name: {"state": br.state, "failure_count": br.failure_count}
+        for name, br in breakers
+    }

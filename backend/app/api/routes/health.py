@@ -34,10 +34,11 @@ def api_root() -> dict[str, object]:
             "list_grievances": "GET /api/grievances",
             "grievance_detail": "GET /api/grievances/{id}",
             "review_queue": "GET /api/review-queue",
+            "work_orders": "GET / POST /api/work-orders",
             "hotspots": "GET /api/analytics/hotspots",
             "metrics": "GET /api/operations/metrics",
             "audit_logs": "GET /api/audit-logs",
-            "traces": "GET /api/traces/{grievance_id}",
+            "traces": "GET /api/traces/{trace_or_grievance_id}",
             "categories": "GET /api/categories",
             "departments": "GET /api/departments",
         },
@@ -76,18 +77,25 @@ def health_check(db: Session = Depends(get_db)) -> dict[str, object]:
     # --- LLM + circuit breaker ---
     llm_status: dict[str, object]
     try:
-        from backend.app.services.circuit_breaker import get_circuit_breaker
+        from backend.app.services.circuit_breaker import (
+            get_all_breaker_states,
+            get_circuit_breaker,
+        )
 
         cb = get_circuit_breaker()
+        all_breakers = get_all_breaker_states()
+        any_open = cb.state == "OPEN" or any(
+            info.get("state") == "OPEN" for info in all_breakers.values()
+        )
         llm_status = {
-            "status": "ok",
+            "status": "degraded" if any_open else "ok",
             "provider": settings.active_llm_mode,
             "circuit_breaker": cb.state,
             "failure_count": cb.failure_count,
+            "providers": all_breakers,
         }
-        if cb.state == "OPEN":
-            llm_status["status"] = "degraded"
-            llm_status["note"] = "Circuit OPEN — using mock_local_structured fallback"
+        if any_open:
+            llm_status["note"] = "Circuit OPEN — automatic failover/local fallback active"
     except Exception as exc:
         llm_status = {"status": "unknown", "detail": str(exc)}
 

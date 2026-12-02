@@ -61,6 +61,14 @@ class WorkOrderOut(BaseModel):
     created_at: datetime
 
 
+class WorkOrderCreateRequest(BaseModel):
+    """Officer-only simulated work-order creation request."""
+
+    grievance_id: str
+    department_id: str | None = None
+    note: str = ""
+
+
 class GrievanceSubmitRequest(BaseModel):
     thread_id: str | None = None
     original_text: str | None = Field(default=None, max_length=4000)

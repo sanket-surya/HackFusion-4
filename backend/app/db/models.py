@@ -352,7 +352,7 @@ class AuditLog(Base):
     tool_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
     tool_result: Mapped[str | None] = mapped_column(Text, nullable=True)
     timestamp: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, default=utc_now
+        DateTime(timezone=True), nullable=False, default=utc_now, index=True
     )
 
 

@@ -13,6 +13,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import SecretStr
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+from tenacity import retry, stop_after_attempt, wait_exponential
 
 from backend.app.config import Settings, get_settings
 from backend.app.db.models import CategoryMaster, GrievanceHistory
@@ -115,22 +116,33 @@ KEYWORD_HINTS: dict[str, list[str]] = {
         "two wheeler",
         "road surface",
         "damaged road",
+        "khadda",
+        "rasta",
         "खड्डा",
         "रस्ता",
         "गड्ढा",
     ],
     "C002": ["footpath", "sidewalk", "pedestrian", "loose tiles", "पायवाट", "फुटपाथ"],
-    "C003": ["pipeline", "water pipe", "leaking", "leakage", "गळती", "पाईपलाईन"],
-    "C004": ["irregular water", "low water pressure", "water supply", "पाणी पुरवठा", "पाणी"],
+    "C003": ["pipeline", "water pipe", "leaking", "leakage", "galti", "गळती", "पाईपलाईन"],
+    "C004": [
+        "irregular water",
+        "low water pressure",
+        "water supply",
+        "pani",
+        "पाणी पुरवठा",
+        "पाणी",
+    ],
     "C005": ["unusual colour", "unusual smell", "water quality", "dirty water", "दूषित पाणी"],
     "C006": ["waste collection", "garbage vehicle", "missed waste", "कचरा गाडी"],
-    "C007": ["open plot", "litter", "garbage", "dumping", "कचरा"],
+    "C007": ["open plot", "litter", "garbage", "dumping", "kachra", "कचरा"],
     "C008": [
         "drainage",
         "drain",
         "overflowing",
         "blocked drain",
         "stagnating",
+        "gatar",
+        "nala",
         "गटार",
         "नाला",
         "नाली",
@@ -309,6 +321,7 @@ def _fallback_extract(
     session: Session,
     *,
     complaint_text: str,
+    classification_text: str | None = None,
     location_hint: str | None,
     taluka_hint: str | None,
     locality_hint: str | None,
@@ -317,12 +330,13 @@ def _fallback_extract(
     stmt = select(CategoryMaster).order_by(CategoryMaster.category_id)
     categories = list(session.scalars(stmt).all())
     location_map = _known_locations(session)
+    match_text = classification_text or complaint_text
     taluka, locality, location = _extract_location(
-        complaint_text, location_map, location_hint, taluka_hint, locality_hint
+        match_text, location_map, location_hint, taluka_hint, locality_hint
     )
 
-    lowered = complaint_text.lower()
-    query_vec = compute_embedding(complaint_text)
+    lowered = match_text.lower()
+    query_vec = compute_embedding(match_text)
 
     scored: list[tuple[float, CategoryMaster, int]] = []
     for cat in categories:
@@ -422,9 +436,9 @@ def run_structured_intake(
     cfg = settings or get_settings()
     mode = cfg.active_llm_mode
 
-    # Transliterate Marathi/Hindi Devanagari civic terms → English before classification
+    # Keep citizen's raw text clean for description; transliterate a copy for classification
     language = detect_language(complaint_text, language)
-    complaint_text = _transliterate_to_english(complaint_text, language)
+    classification_text = _transliterate_to_english(complaint_text, language)
 
     if mode in {"gemini", "openai"}:
         categories = list(
@@ -435,92 +449,109 @@ def run_structured_intake(
             f"(default_priority={c.default_priority})"
             for c in categories
         )
-        # Fetch versioned prompt from Langfuse registry (fallback to local constant)
         base_prompt = _get_intake_prompt(cfg)
         system_prompt = base_prompt + f"\n\nValid categories:\n{cat_catalog}"
+        hint_line = (
+            f"\nNormalized civic hints: {classification_text}"
+            if classification_text != complaint_text
+            else ""
+        )
         user_prompt = (
             f"Language: {language}\n"
             f"Location hint: {location_hint or locality_hint or taluka_hint or 'None'}\n"
-            f"Complaint: {complaint_text}"
+            f"Complaint: {complaint_text}{hint_line}"
         )
         providers = _build_provider_chain(cfg, mode)
+        location_map = _known_locations(session)
+        valid_ids = {c.category_id for c in categories}
 
-        def _invoke_chain() -> tuple[IntakeExtractionOutput, IntakeMetadata]:
-            last_exc: Exception | None = None
-            for provider_mode, provider_model in providers:
-                try:
-                    llm: BaseChatModel
-                    if provider_mode == "gemini":
-                        from langchain_google_genai import ChatGoogleGenerativeAI
+        for provider_mode, provider_model in providers:
+            breaker = get_circuit_breaker(provider_mode)
 
-                        llm = ChatGoogleGenerativeAI(
-                            model=provider_model,
-                            google_api_key=cfg.google_api_key,
-                            temperature=0,
-                        )
-                    else:
-                        from langchain_openai import ChatOpenAI
+            @retry(
+                stop=stop_after_attempt(2),
+                wait=wait_exponential(multiplier=0.2, min=0.2, max=1.0),
+                reraise=True,
+            )
+            def _call_single_provider(
+                p_mode: str = provider_mode, p_model: str = provider_model
+            ) -> tuple[IntakeExtractionOutput, IntakeMetadata]:
+                llm: BaseChatModel
+                if p_mode == "gemini":
+                    from langchain_google_genai import ChatGoogleGenerativeAI
 
-                        llm = ChatOpenAI(
-                            model=provider_model,
-                            api_key=SecretStr(cfg.openai_api_key),
-                            temperature=0,
-                        )
-
-                    structured = llm.with_structured_output(IntakeExtractionOutput)
-                    result = structured.invoke(
-                        [SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)]
+                    llm = ChatGoogleGenerativeAI(
+                        model=p_model,
+                        google_api_key=cfg.google_api_key,
+                        temperature=0,
+                        timeout=15.0,
+                        max_retries=1,
                     )
-                    if isinstance(result, IntakeExtractionOutput):
-                        valid_ids = {c.category_id for c in categories}
-                        if result.category_id not in valid_ids:
-                            result.category_id = None
-                            result.confidence = min(float(result.confidence or 0.5), 0.55)
-                        location_map = _known_locations(session)
-                        tal, loc, fmt = _extract_location(
-                            complaint_text,
-                            location_map,
-                            location_hint or result.location,
-                            taluka_hint or result.taluka,
-                            locality_hint or result.locality,
-                        )
-                        result.taluka = tal or result.taluka
-                        result.locality = loc or result.locality
-                        result.location = fmt or result.location
-                        prompt_tokens = max(
-                            80, len(system_prompt.split()) + len(user_prompt.split())
-                        )
-                        return result, IntakeMetadata(
-                            llm_mode=provider_mode,
-                            model_name=provider_model,
-                            prompt_tokens=prompt_tokens,
-                            completion_tokens=85,
-                            total_tokens=prompt_tokens + 85,
-                        )
-                except Exception as exc:
-                    last_exc = exc
-                    logger.warning(
-                        "LLM provider %s (%s) failed, trying next (%s)",
-                        provider_mode,
-                        provider_model,
-                        exc,
-                    )
-            raise RuntimeError(f"All external LLM providers failed: {last_exc}")
+                else:
+                    from langchain_openai import ChatOpenAI
 
-        return get_circuit_breaker().call(
-            _invoke_chain,
-            fallback=lambda: _fallback_extract(
-                session,
-                complaint_text=complaint_text,
-                location_hint=location_hint,
-                taluka_hint=taluka_hint,
-                locality_hint=locality_hint,
-            ),
-        )
+                    llm = ChatOpenAI(
+                        model=p_model,
+                        api_key=SecretStr(cfg.openai_api_key),
+                        temperature=0,
+                        request_timeout=15.0,
+                        max_retries=1,
+                    )
+
+                structured = llm.with_structured_output(
+                    IntakeExtractionOutput, include_raw=True
+                )
+                raw_resp = structured.invoke(
+                    [SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)]
+                )
+                parsed = raw_resp.get("parsed") if isinstance(raw_resp, dict) else raw_resp
+                raw_msg = raw_resp.get("raw") if isinstance(raw_resp, dict) else None
+                if not isinstance(parsed, IntakeExtractionOutput):
+                    raise RuntimeError(f"{p_mode} returned invalid structured payload.")
+
+                if parsed.category_id not in valid_ids:
+                    parsed.category_id = None
+                    parsed.confidence = min(float(parsed.confidence or 0.5), 0.55)
+                tal, loc, fmt = _extract_location(
+                    classification_text,
+                    location_map,
+                    location_hint or parsed.location,
+                    taluka_hint or parsed.taluka,
+                    locality_hint or parsed.locality,
+                )
+                parsed.taluka = tal or parsed.taluka
+                parsed.locality = loc or parsed.locality
+                parsed.location = fmt or parsed.location
+
+                usage = getattr(raw_msg, "usage_metadata", None) or {}
+                est_prompt = max(80, len(system_prompt.split()) + len(user_prompt.split()))
+                prompt_tokens = int(usage.get("input_tokens") or est_prompt)
+                completion_tokens = int(usage.get("output_tokens") or 85)
+                total_tokens = int(usage.get("total_tokens") or (prompt_tokens + completion_tokens))
+                return parsed, IntakeMetadata(
+                    llm_mode=p_mode,
+                    model_name=p_model,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    total_tokens=total_tokens,
+                )
+
+            try:
+                res = breaker.call(_call_single_provider, fallback=None)
+                if res is not None:
+                    return res
+            except Exception as exc:
+                logger.warning(
+                    "LLM provider %s (%s) failed/open, trying next (%s)",
+                    provider_mode,
+                    provider_model,
+                    exc,
+                )
 
     return _fallback_extract(
         session,
         complaint_text=complaint_text,
+        classification_text=classification_text,
         location_hint=location_hint,
         taluka_hint=taluka_hint,
         locality_hint=locality_hint,
@@ -579,6 +610,8 @@ def transcribe_voice_complaint(
                 model=cfg.gemini_model,
                 google_api_key=cfg.google_api_key,
                 temperature=0,
+                timeout=15.0,
+                max_retries=1,
             )
             msg = HumanMessage(
                 content=[
@@ -603,7 +636,9 @@ def transcribe_voice_complaint(
                 raise RuntimeError("Empty transcript returned by Gemini audio.")
             return transcript, detect_language(transcript, language), "gemini_audio"
 
-        return get_circuit_breaker().call(_gemini_transcribe, fallback=_mock_transcribe)
+        return get_circuit_breaker("gemini_audio").call(
+            _gemini_transcribe, fallback=_mock_transcribe
+        )
 
     return _mock_transcribe()
 

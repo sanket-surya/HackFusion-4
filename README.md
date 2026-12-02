@@ -19,17 +19,18 @@ An agentic civic grievance triage and officer decision-support prototype built w
 backend/app/
   api/routes/       # FastAPI routes (health, catalog, intake, grievances, review_queue,
                     #   work_orders, audit, traces, operations)
-  db/               # SQLAlchemy 2.0 ORM models (12 tables, compound indexes) & session
-  graph/            # LangGraph StateGraph nodes, conditional edges, pause/resume checkpoints
-  observability/    # Langfuse SDK wrapper (cached client) + sanitized local JSON trace fallback
+  db/               # SQLAlchemy 2.0 ORM models (13 tables), Neon/SQLite engine & LangGraph checkpointer
+  evals/            # Offline/CI evaluation suite with optional Langfuse score logging
+  graph/            # Unified LangGraph StateGraph (native interrupt/Command) & shared finalizer
+  observability/    # Langfuse v5 OTel wrapper + sanitized local JSON trace fallback
   policy/           # Deterministic confidence validation & DB-backed policy gate
   schemas/          # Pydantic v2 request/response contracts
-  security/         # Shared RBAC helpers (require_officer, require_roles, ActorContext)
-  services/         # audit (centralized), cache (HybridTTLCache), embeddings, intake LLM,
-                    #   RAG, duplicates (SQL pre-filter), SLA, redaction
-backend/tests/      # pytest suite (18 tests: datasets, confidence/policy, LangGraph,
-                    #   RAG/duplicates/SLA, API, security/demos, upgrades)
-db/migrations/      # Supabase PostgreSQL + pgvector DDL, HNSW/GIN indexes, and RLS policies
+  security/         # Shared JWT/JWKS + demo RBAC helpers (can_view_sensitive, require_officer)
+  services/         # audit, cache (HybridTTLCache), circuit_breaker, embeddings, intake_llm,
+                    #   RAG (Neon SQL RRF), duplicates + cluster surge, SLA, redaction, work_orders
+backend/alembic/    # Alembic DDL migrations targeting Neon direct URL / SQLite
+backend/tests/      # pytest suite (datasets, policy, LangGraph, RAG/SLA, API, security, improvements)
+db/migrations/      # Neon PostgreSQL + pgvector DDL, HNSW/GIN indexes, and GUC RLS policies
 scripts/            # Idempotent CSV seeder (seed_datasets.py) + Scenarios A/B/C demo runner
 ```
 
@@ -78,42 +79,36 @@ Health: `http://127.0.0.1:8000/api/health`
 | `GET` | `/` | Service overview + endpoint map |
 | `GET` | `/api/health` | Health check with DB status |
 | `GET` | `/docs` | Interactive Swagger UI |
-| `POST` | `/api/intake/submit` | Submit a new grievance (LangGraph workflow) |
-| `POST` | `/api/intake/confirm/{grievance_id}` | Citizen confirmation (resumes paused graph) |
-| `GET` | `/api/grievances` | List/search grievances (role-aware redaction) |
+| `POST` | `/api/intake/draft` | Draft extraction (pauses on LangGraph `interrupt()`) |
+| `POST` | `/api/intake/voice` | Voice transcription + structured draft (`mock` / Gemini audio) |
+| `GET` | `/api/intake/status/{grievance_id}` | Citizen status, SLA countdown, and redacted timeline |
+| `POST` | `/api/grievances` | Confirm & resume LangGraph workflow (`Command(resume=...)`) |
+| `GET` | `/api/grievances` | List/search grievances (batched, role-aware redaction) |
 | `GET` | `/api/grievances/{id}` | Single grievance detail + RAG evidence |
 | `PATCH` | `/api/grievances/{id}/assign` | Officer department assignment |
 | `PATCH` | `/api/grievances/{id}/status` | Status update / citizen dispute escalation |
-| `GET` | `/api/grievances/{id}/duplicates` | Related-case links (never merged) |
+| `GET` | `/api/grievances/{id}/duplicates` | Related-case links (officer-only for sensitive cases) |
 | `GET` | `/api/grievances/{id}/sla` | SLA prediction (recommendation) |
-| `GET` | `/api/grievances/{id}/audit` | Chronological audit trail |
-| `GET` | `/api/review-queue` | Officer human-review queue |
-| `POST` | `/api/review-queue/{id}/action` | Officer review decision |
-| `GET` | `/api/work-orders` | Simulated work orders |
-| `GET` | `/api/operations/hotspots` | Hotspot analytics (cached 30s) |
-| `GET` | `/api/audit` | System-wide audit log |
-| `GET` | `/api/traces/{grievance_id}` | Sanitized Langfuse/local trace |
+| `GET` | `/api/grievances/{id}/audit` | Chronological audit trail (redacted when protected) |
+| `GET` | `/api/review-queue` | Officer human-review queue (includes `sentiment`) |
+| `POST` | `/api/review-queue/{id}/action` | Officer decision (`APPROVE` issues simulated work order) |
+| `GET` / `POST` | `/api/work-orders` | List (redacted if protected) / issue simulated work orders |
+| `GET` | `/api/analytics/hotspots` | Hotspot analytics (cached 30s) |
+| `GET` | `/api/operations/metrics` | SQL-aggregated operational KPIs & circuit-breaker state |
+| `GET` | `/api/incidents` | Duplicate incident clusters (non-destructive) |
+| `GET` | `/api/notifications` | Simulated notifications (masked for `officer_basic`) |
+| `GET` | `/api/audit-logs` | System-wide audit log (officer-only unscoped) |
+| `GET` | `/api/traces/{trace_or_grievance_id}` | Sanitized Langfuse/local trace by `trace_id` or `grievance_id` |
 | `GET` | `/api/categories` | Category master (cached 5 min) |
 | `GET` | `/api/departments` | Department directory (cached 5 min) |
 | `GET` | `/api/grievances/history` | 800-record synthetic history search |
-
-## Architecture Highlights
-
-- **RBAC**: `require_officer()` / `require_roles()` shared helpers in `backend/app/security/auth.py` — no inline role checks duplicated across routes.
-- **Audit**: `append_audit_event()` in `backend/app/services/audit.py` — single centralized writer used by all graph nodes and API routes.
-- **Cache**: `HybridTTLCache` in `backend/app/services/cache.py` — Redis when configured, thread-safe in-memory TTL fallback. Used for hotspot analytics (30s) and catalog endpoints (5 min). Invalidated on every DB mutation.
-- **Idempotency**: LangGraph `resume_or_submit_grievance` guards against re-running completed workflows — prevents duplicate WorkOrders/SlaPredictions on retry.
-- **N+1 elimination**: `operations.py` and `review_queue.py` use batch `.in_()` queries and grouped SQL aggregations instead of per-row DB round-trips.
-- **DB indexes**: Compound indexes on `grievances(status, created_at)`, `grievances(category_id, status)`, `grievances(taluka, status)`, and `grievance_history(locality, status)` for fast filtered list queries.
-- **Observability**: Langfuse client cached per credentials; local JSON trace fallback writes to `backend/local_data/traces/`. Traces sanitized for non-officer viewers (sensitive spans stripped).
-- **Correlation**: `X-Request-ID` and `X-Process-Time-Ms` headers injected by `RequestCorrelationMiddleware` on every response.
 
 ## Environment Variables & Fallbacks
 
 Copy `.env.example` to `.env` for optional cloud integrations:
 
-- **Database**: Defaults to SQLite (`backend/local_data/grievance_demo.db`) when `DATABASE_URL` is omitted; supports Supabase PostgreSQL + `pgvector` using migrations in `db/migrations/`.
-- **LLM Intake**: `LLM_PROVIDER=auto` selects Gemini (`GOOGLE_API_KEY`) or OpenAI (`OPENAI_API_KEY`) when configured, otherwise falls back transparently to `mock_local_structured`.
+- **Database (Neon Serverless Postgres)**: Defaults to SQLite (`backend/local_data/grievance_demo.db`) when `DATABASE_URL` is omitted; supports Neon PostgreSQL + `pgvector` (`-pooler` `DATABASE_URL` with `prepare_threshold=0` and `DATABASE_DIRECT_URL` for `alembic -c backend\alembic.ini upgrade head`).
+- **LLM Intake**: `LLM_PROVIDER=auto` selects Gemini (`GOOGLE_API_KEY`) ↔ OpenAI (`OPENAI_API_KEY`) failover wrapped in per-provider circuit breakers + timeouts, otherwise falls back transparently to `mock_local_structured`.
 - **Observability**: Sends traces to Langfuse when `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` are set, otherwise writes sanitized trace JSONs locally under `backend/local_data/traces/`.
 - **Cache**: Set `REDIS_URL` (e.g. `redis://localhost:6379/0`) to enable Redis-backed cache; omit to use in-memory TTL fallback.
-- **Auth**: Set `SUPABASE_JWT_SECRET` for production JWT validation. When `DEMO_AUTH_ENABLED=true` (default), use `X-Demo-Role: citizen | officer | officer_basic | admin` header for local testing.
+- **Auth**: Set `JWT_SECRET` or `JWT_JWKS_URL` for production JWT validation. When `DEMO_AUTH_ENABLED=true` (default), use `X-Demo-Role: citizen | officer | officer_basic | admin` header for local testing.

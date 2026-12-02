@@ -6,7 +6,7 @@ from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from backend.app.config import get_settings
@@ -29,6 +29,7 @@ from backend.app.schemas.grievance import (
 from backend.app.security.auth import ActorContext, get_actor_context, require_officer
 from backend.app.services.cache import get_cache
 from backend.app.services.circuit_breaker import get_circuit_breaker
+from backend.app.services.redaction import REDACTED_TEXT
 from backend.app.services.sla import calculate_sla_status
 from backend.app.services.sla_monitor import get_monitor_status
 
@@ -104,7 +105,16 @@ def list_incident_clusters(
 
     results: list[IncidentClusterOut] = []
     for root, members in clusters.items():
-        # Resolve representative category/taluka/locality from batch-loaded live or history rows
+        # Treat entire cluster as protected if ANY member grievance/history is sensitive
+        any_protected = any(
+            (live_by_id[gid].sensitive or live_by_id[gid].identity_hiding)
+            for gid in members
+            if gid in live_by_id
+        ) or any(
+            (hist_by_id[gid].sensitive or hist_by_id[gid].identity_hiding)
+            for gid in members
+            if gid in hist_by_id
+        )
         cat_id: str | None = None
         taluka: str | None = None
         locality: str | None = None
@@ -112,14 +122,14 @@ def list_incident_clusters(
             g = live_by_id.get(gid)
             if g is not None:
                 cat_id = g.category_id
-                if not (g.sensitive or g.identity_hiding):
+                if not any_protected:
                     taluka = g.taluka
                     locality = g.locality
                 break
             h = hist_by_id.get(gid)
             if h is not None:
                 cat_id = h.category_id
-                if not (h.sensitive or h.identity_hiding):
+                if not any_protected:
                     taluka = h.broad_location_taluka
                     locality = h.broad_location_locality
                 break
@@ -149,7 +159,7 @@ def list_simulated_notifications(
     db: Session = Depends(get_db),
 ) -> list[SimulatedNotificationOut]:
     """List simulated department notification / mock webhook entries (never sent externally)."""
-    require_officer(
+    role = require_officer(
         actor,
         allow_basic=True,
         detail="Operational incident & notification views require an officer role.",
@@ -159,21 +169,34 @@ def list_simulated_notifications(
         stmt = stmt.where(SimulatedNotification.grievance_id == grievance_id)
     stmt = stmt.order_by(SimulatedNotification.created_at.desc()).limit(limit)
     rows = db.scalars(stmt).all()
-    return [
-        SimulatedNotificationOut(
-            id=r.id,
-            grievance_id=r.grievance_id,
-            department_id=r.department_id,
-            channel=r.channel,
-            target_placeholder=r.target_placeholder,
-            mock_webhook_id=r.mock_webhook_id,
-            message_summary=r.message_summary,
-            is_simulated=True,
-            dispatched_externally=False,
-            created_at=r.created_at,
+    if not rows:
+        return []
+    gids = {r.grievance_id for r in rows}
+    grievances_by_id = {
+        g.grievance_id: g
+        for g in db.scalars(select(Grievance).where(Grievance.grievance_id.in_(gids))).all()
+    }
+    mask_basic = role == "officer_basic"
+    outs: list[SimulatedNotificationOut] = []
+    for r in rows:
+        g = grievances_by_id.get(r.grievance_id)
+        is_prot = bool(g is not None and (g.sensitive or g.identity_hiding))
+        summary = REDACTED_TEXT if (mask_basic and is_prot) else r.message_summary
+        outs.append(
+            SimulatedNotificationOut(
+                id=r.id,
+                grievance_id=r.grievance_id,
+                department_id=r.department_id,
+                channel=r.channel,
+                target_placeholder=r.target_placeholder,
+                mock_webhook_id=r.mock_webhook_id,
+                message_summary=summary,
+                is_simulated=True,
+                dispatched_externally=False,
+                created_at=r.created_at,
+            )
         )
-        for r in rows
-    ]
+    return outs
 
 
 @router.get("/analytics/hotspots", response_model=list[HotspotOut])
@@ -290,32 +313,33 @@ def list_taluka_hotspots(
 def get_operations_metrics(
     db: Session = Depends(get_db),
 ) -> OperationsMetricsOut:
-    """Return operational KPIs across live intake, auto-routing, SLA risk, and circuit breaker."""
+    """Return SQL-aggregated operational KPIs across intake, routing, SLA, and circuit breaker."""
     settings = get_settings()
-    now = datetime.now(UTC)
-    cutoff_24h = now - timedelta(hours=24)
+    cutoff_24h = datetime.now(UTC) - timedelta(hours=24)
 
-    all_grievances = db.scalars(select(Grievance)).all()
-    total_grievances = len(all_grievances)
+    agg = db.execute(
+        select(
+            func.count(Grievance.grievance_id),
+            func.sum(case((Grievance.submission_date >= cutoff_24h, 1), else_=0)),
+            func.sum(
+                case(
+                    (
+                        (Grievance.work_order_created.is_(True))
+                        & (Grievance.human_review_required.is_(False)),
+                        1,
+                    ),
+                    else_=0,
+                )
+            ),
+            func.sum(case((Grievance.sla_risk == "OVERDUE", 1), else_=0)),
+        )
+    ).one()
+    total_grievances = int(agg[0] or 0)
+    intake_24h = int(agg[1] or 0)
+    auto_routed = int(agg[2] or 0)
+    sla_breach = int(agg[3] or 0)
 
-    intake_24h = 0
-    auto_routed = 0
-    sla_breach = 0
-    cat_counts: dict[str, int] = defaultdict(int)
-    for g in all_grievances:
-        created = g.created_at or g.submission_date
-        if created is not None:
-            created_utc = created if created.tzinfo is not None else created.replace(tzinfo=UTC)
-            if created_utc >= cutoff_24h:
-                intake_24h += 1
-        if g.work_order_created and not g.human_review_required:
-            auto_routed += 1
-        if g.sla_risk == "OVERDUE":
-            sla_breach += 1
-        if g.category_id:
-            cat_counts[g.category_id] += 1
-
-    human_review_pending = (
+    human_review_pending = int(
         db.scalar(
             select(func.count())
             .select_from(ReviewQueueItem)
@@ -323,21 +347,29 @@ def get_operations_metrics(
         )
         or 0
     )
-    work_orders_created = db.scalar(select(func.count()).select_from(WorkOrder)) or 0
-    dup_flagged_ids = db.scalars(select(GrievanceDuplicate.new_grievance_id).distinct()).all()
-    duplicate_flagged_count = len(dup_flagged_ids)
+    work_orders_created = int(db.scalar(select(func.count()).select_from(WorkOrder)) or 0)
+    duplicate_flagged_count = int(
+        db.scalar(select(func.count(func.distinct(GrievanceDuplicate.new_grievance_id)))) or 0
+    )
 
     cat_names = {
-        c.category_id: c.subcategory
-        for c in db.scalars(select(CategoryMaster)).all()
+        c.category_id: c.subcategory for c in db.scalars(select(CategoryMaster)).all()
     }
+    top_cat_rows = db.execute(
+        select(Grievance.category_id, func.count(Grievance.grievance_id).label("cnt"))
+        .where(Grievance.category_id.is_not(None))
+        .group_by(Grievance.category_id)
+        .order_by(func.count(Grievance.grievance_id).desc())
+        .limit(5)
+    ).all()
     top_categories = [
         {
             "category_id": cid,
-            "subcategory": cat_names.get(cid, cid),
-            "count": count,
+            "subcategory": cat_names.get(str(cid), str(cid)),
+            "count": int(cnt),
         }
-        for cid, count in sorted(cat_counts.items(), key=lambda kv: kv[1], reverse=True)[:5]
+        for cid, cnt in top_cat_rows
+        if cid
     ]
 
     denom = max(total_grievances, 1)
@@ -348,14 +380,14 @@ def get_operations_metrics(
         intake_last_24h=intake_24h,
         auto_routed_count=auto_routed,
         auto_routed_pct=round((auto_routed / denom) * 100.0, 1) if total_grievances else 0.0,
-        human_review_pending=int(human_review_pending),
+        human_review_pending=human_review_pending,
         sla_breach_count=sla_breach,
         sla_breach_rate_pct=round((sla_breach / denom) * 100.0, 1) if total_grievances else 0.0,
         duplicate_flagged_count=duplicate_flagged_count,
         duplicate_rate_pct=(
             round((duplicate_flagged_count / denom) * 100.0, 1) if total_grievances else 0.0
         ),
-        work_orders_created=int(work_orders_created),
+        work_orders_created=work_orders_created,
         top_categories=top_categories,
         circuit_breaker=cb.state,
         llm_mode=settings.active_llm_mode,

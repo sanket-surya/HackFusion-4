@@ -55,6 +55,26 @@ DOMAIN_EXPANSIONS: dict[str, str] = {
 TOKEN_RE = re.compile(r"[\w\u0900-\u097F]+", re.UNICODE)
 
 
+def format_embedding_corpus(
+    *,
+    text: str,
+    category: str | None = None,
+    subcategory: str | None = None,
+    taluka: str | None = None,
+    locality: str | None = None,
+) -> str:
+    """Build ancestor-prefixed hierarchical text for RAG & hybrid search indexing."""
+    header_parts = [p.strip() for p in (category, subcategory) if p and p.strip()]
+    geo_parts = [p.strip() for p in (taluka, locality) if p and p.strip()]
+    prefix_segments = []
+    if header_parts:
+        prefix_segments.append(" > ".join(header_parts))
+    if geo_parts:
+        prefix_segments.append(", ".join(geo_parts))
+    prefix = " | ".join(prefix_segments)
+    return f"{prefix} | {text}".strip(" |") if prefix else text.strip()
+
+
 def expand_and_normalize(text: str) -> str:
     """Expand known multilingual/civic synonyms and lowercase."""
     cleaned = text.strip().lower()

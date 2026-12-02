@@ -74,6 +74,10 @@ def _run_sla_monitor_tick(
 
     try:
         with session_factory() as session:
+            cat_sla_map = {
+                c.category_id: int(c.sla_days)
+                for c in session.scalars(select(CategoryMaster)).all()
+            }
             stmt = select(Grievance).where(Grievance.status.in_(_ACTIVE_STATUSES))
             grievances = session.scalars(stmt).all()
             checked = len(grievances)
@@ -82,8 +86,7 @@ def _run_sla_monitor_tick(
                 if grv.submission_date is None or grv.category_id is None:
                     continue
 
-                cat = session.get(CategoryMaster, grv.category_id)
-                sla_days = int(cat.sla_days) if cat else int(grv.sla_days or 5)
+                sla_days = cat_sla_map.get(grv.category_id, int(grv.sla_days or 5))
 
                 sub_dt = (
                     grv.submission_date
@@ -168,6 +171,7 @@ def start_sla_monitor(
         _run_sla_monitor_tick,
         trigger="interval",
         minutes=interval_minutes,
+        next_run_time=datetime.now(UTC),
         args=[session_factory, cfg],
         id="sla_monitor",
         name="SLA Risk Monitor",

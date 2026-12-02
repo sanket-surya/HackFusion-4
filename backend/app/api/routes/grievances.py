@@ -9,7 +9,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from backend.app.api.routes.intake import _build_grievance_out
+from backend.app.api.routes.audit import audit_events_to_out
+from backend.app.api.routes.intake import _build_grievance_out, _build_grievance_out_batch
 from backend.app.config import get_settings
 from backend.app.db.models import (
     AuditLog,
@@ -28,7 +29,12 @@ from backend.app.schemas.grievance import (
     GrievanceStatusUpdateRequest,
     SlaPredictionOut,
 )
-from backend.app.security.auth import ActorContext, get_actor_context, require_officer
+from backend.app.security.auth import (
+    ActorContext,
+    can_view_sensitive,
+    get_actor_context,
+    require_officer,
+)
 from backend.app.services.audit import append_audit_event
 from backend.app.services.cache import get_cache
 from backend.app.services.rag import retrieve_supporting_cases
@@ -80,7 +86,10 @@ def list_grievances(
         )
     stmt = stmt.order_by(Grievance.created_at.desc()).limit(limit)
     rows = db.scalars(stmt).all()
-    return [_build_grievance_out(db, row, viewer_role=actor.role) for row in rows]
+    viewer_role = (
+        "officer" if can_view_sensitive(actor, citizen_id=None) else actor.role
+    )
+    return _build_grievance_out_batch(db, rows, viewer_role=viewer_role)
 
 
 @router.get("/{grievance_id}", response_model=GrievanceOut)
@@ -94,9 +103,10 @@ def get_grievance_detail(
     if row is None:
         raise HTTPException(status_code=404, detail=f"Grievance {grievance_id} not found.")
 
-    role_norm = actor.role
     is_protected = row.sensitive or row.identity_hiding
-    if is_protected and role_norm not in {"officer", "admin", "citizen_owner", "owner"}:
+    privileged = can_view_sensitive(actor, citizen_id=row.citizen_id)
+    viewer_role = "officer" if privileged else actor.role
+    if is_protected and not privileged:
         evidence: list[dict[str, object]] = []
     else:
         evidence = retrieve_supporting_cases(
@@ -116,7 +126,7 @@ def get_grievance_detail(
     return _build_grievance_out(
         db,
         row,
-        viewer_role=role_norm,
+        viewer_role=viewer_role,
         retrieved_cases=evidence,
     )
 
@@ -282,12 +292,20 @@ def update_grievance_status(
 @router.get("/{grievance_id}/duplicates", response_model=list[DuplicateMatchOut])
 def get_grievance_duplicates(
     grievance_id: str,
+    actor: ActorContext = Depends(get_actor_context),
     db: Session = Depends(get_db),
 ) -> list[DuplicateMatchOut]:
     """Return preserved duplicate / related-case links without merging."""
     row = db.get(Grievance, grievance_id)
     if row is None:
         raise HTTPException(status_code=404, detail=f"Grievance {grievance_id} not found.")
+    if (row.sensitive or row.identity_hiding) and not can_view_sensitive(
+        actor, citizen_id=row.citizen_id
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Duplicate records for protected grievances are restricted to officers.",
+        )
 
     dups = db.scalars(
         select(GrievanceDuplicate)
@@ -315,12 +333,16 @@ def get_grievance_duplicates(
 @router.get("/{grievance_id}/sla", response_model=SlaPredictionOut)
 def get_grievance_sla(
     grievance_id: str,
+    actor: ActorContext = Depends(get_actor_context),
     db: Session = Depends(get_db),
 ) -> SlaPredictionOut:
     """Return SLA prediction for a grievance (explicitly marked as recommendation)."""
     row = db.get(Grievance, grievance_id)
     if row is None:
         raise HTTPException(status_code=404, detail=f"Grievance {grievance_id} not found.")
+    hide_cat = (row.sensitive or row.identity_hiding) and not can_view_sensitive(
+        actor, citizen_id=row.citizen_id
+    )
 
     sla_row = db.scalars(
         select(SlaPrediction)
@@ -330,7 +352,7 @@ def get_grievance_sla(
     if sla_row is not None:
         return SlaPredictionOut(
             grievance_id=sla_row.grievance_id,
-            category_id=sla_row.category_id,
+            category_id=None if hide_cat else sla_row.category_id,
             sla_days=sla_row.sla_days,
             submission_date=sla_row.submission_date,
             due_date=sla_row.due_date,
@@ -349,7 +371,7 @@ def get_grievance_sla(
     )
     return SlaPredictionOut(
         grievance_id=row.grievance_id,
-        category_id=row.category_id,
+        category_id=None if hide_cat else row.category_id,
         sla_days=computed["sla_days"],
         submission_date=sub_dt,
         due_date=computed["due_date"],
@@ -361,9 +383,10 @@ def get_grievance_sla(
 @router.get("/{grievance_id}/audit", response_model=list[AuditEventOut])
 def get_grievance_audit_events(
     grievance_id: str,
+    actor: ActorContext = Depends(get_actor_context),
     db: Session = Depends(get_db),
 ) -> list[AuditEventOut]:
-    """Return chronological audit trail (concise decision summaries; zero chain-of-thought)."""
+    """Return chronological audit trail (concise redacted summaries; zero chain-of-thought)."""
     row = db.get(Grievance, grievance_id)
     if row is None:
         raise HTTPException(status_code=404, detail=f"Grievance {grievance_id} not found.")
@@ -373,20 +396,4 @@ def get_grievance_audit_events(
         .where(AuditLog.grievance_id == grievance_id)
         .order_by(AuditLog.timestamp.asc())
     ).all()
-    return [
-        AuditEventOut(
-            event_id=e.event_id,
-            grievance_id=e.grievance_id,
-            actor_type=e.actor_type,
-            actor_name=e.actor_name,
-            model_name=e.model_name,
-            action=e.action,
-            output_summary=e.output_summary,
-            confidence=e.confidence,
-            policy_result=e.policy_result,
-            tool_name=e.tool_name,
-            tool_result=e.tool_result,
-            timestamp=e.timestamp,
-        )
-        for e in events
-    ]
+    return audit_events_to_out(db, events, actor)

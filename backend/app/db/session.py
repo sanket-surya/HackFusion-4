@@ -1,4 +1,4 @@
-"""Database engine, session factory, and schema initialization."""
+"""Database engine, Neon/SQLite session factory, and schema initialization."""
 
 from __future__ import annotations
 
@@ -14,18 +14,36 @@ _engine_cache: dict[str, Engine] = {}
 _sessionmaker_cache: dict[str, sessionmaker[Session]] = {}
 
 
+def _build_engine_kwargs(url: str) -> dict[str, object]:
+    """Configure SQLite pragmas or Neon Serverless Postgres (-pooler) connection options."""
+    kwargs: dict[str, object] = {"pool_pre_ping": True, "future": True}
+    if url.startswith("sqlite"):
+        kwargs["connect_args"] = {"check_same_thread": False}
+        return kwargs
+
+    connect_args: dict[str, object] = {}
+    if url.startswith("postgresql") and "sslmode=" not in url:
+        connect_args["sslmode"] = "require"
+    if "-pooler" in url:
+        # Neon PgBouncer transaction-pooler requires disabling psycopg server prepared statements
+        connect_args["prepare_threshold"] = None
+    if connect_args:
+        kwargs["connect_args"] = connect_args
+
+    kwargs["pool_recycle"] = 300
+    kwargs["pool_size"] = 5
+    kwargs["max_overflow"] = 10
+    return kwargs
+
+
 def get_engine(settings: Settings | None = None) -> Engine:
-    """Create or return a cached SQLAlchemy engine for the configured DB URL."""
+    """Create or return a cached SQLAlchemy engine for the configured runtime DB URL."""
     cfg = settings or get_settings()
     url = cfg.resolved_database_url
     if url in _engine_cache:
         return _engine_cache[url]
 
-    connect_args: dict[str, object] = {}
-    if url.startswith("sqlite"):
-        connect_args = {"check_same_thread": False}
-
-    engine = create_engine(url, pool_pre_ping=True, future=True, connect_args=connect_args)
+    engine = create_engine(url, **_build_engine_kwargs(url))
 
     if url.startswith("sqlite"):
         @event.listens_for(engine, "connect")
@@ -34,6 +52,17 @@ def get_engine(settings: Settings | None = None) -> Engine:
             cursor.execute("PRAGMA foreign_keys=ON")
             cursor.close()
 
+    _engine_cache[url] = engine
+    return engine
+
+
+def get_direct_engine(settings: Settings | None = None) -> Engine:
+    """Return engine targeting direct (non-pooler) URL for DDL / Alembic migrations."""
+    cfg = settings or get_settings()
+    url = cfg.resolved_direct_database_url
+    if url in _engine_cache:
+        return _engine_cache[url]
+    engine = create_engine(url, **_build_engine_kwargs(url))
     _engine_cache[url] = engine
     return engine
 
@@ -61,6 +90,7 @@ def _ensure_additive_columns(engine: Engine) -> None:
         if inspector.has_table("audit_logs")
         else set()
     )
+    json_type = "JSONB" if engine.dialect.name == "postgresql" else "JSON"
     alter_statements: list[str] = []
     if "sentiment" not in grievance_cols:
         alter_statements.append(
@@ -73,8 +103,8 @@ def _ensure_additive_columns(engine: Engine) -> None:
         )
     if "retrieved_evidence_snapshot" not in grievance_cols:
         alter_statements.append(
-            "ALTER TABLE grievances ADD COLUMN retrieved_evidence_snapshot "
-            "JSON NOT NULL DEFAULT '[]'"
+            f"ALTER TABLE grievances ADD COLUMN retrieved_evidence_snapshot "
+            f"{json_type} NOT NULL DEFAULT '[]'"
         )
     if audit_cols and "model_name" not in audit_cols:
         alter_statements.append("ALTER TABLE audit_logs ADD COLUMN model_name VARCHAR(128)")
@@ -86,8 +116,12 @@ def _ensure_additive_columns(engine: Engine) -> None:
 
 
 def init_db(settings: Settings | None = None) -> None:
-    """Create all tables in local/configured DB (idempotent)."""
-    engine = get_engine(settings)
+    """Create pgvector extension (on Postgres) and all tables cleanly (idempotent)."""
+    cfg = settings or get_settings()
+    engine = get_direct_engine(cfg) if cfg.is_postgres else get_engine(cfg)
+    if cfg.is_postgres:
+        with engine.begin() as conn:
+            conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
     Base.metadata.create_all(bind=engine)
     _ensure_additive_columns(engine)
 

@@ -1,4 +1,4 @@
-"""LangGraph workflow nodes (Phase 2 vertical slice; Phase 3/4 extend retrieval/actions)."""
+"""Unified LangGraph workflow nodes with shared finalizer and zero duplicate logic."""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
+from langgraph.types import interrupt
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend.app.config import Settings, get_settings
@@ -23,8 +25,12 @@ from backend.app.policy.confidence import evaluate_confidence
 from backend.app.policy.rules import evaluate_policy_gate
 from backend.app.services.audit import append_audit_event as _record_audit
 from backend.app.services.cache import get_cache
-from backend.app.services.duplicates import detect_duplicate_candidates
-from backend.app.services.intake_llm import detect_language, run_structured_intake
+from backend.app.services.duplicates import detect_cluster_surge, detect_duplicate_candidates
+from backend.app.services.intake_llm import (
+    detect_language,
+    extract_location_components,
+    run_structured_intake,
+)
 from backend.app.services.rag import index_live_grievance_embedding, retrieve_supporting_cases
 from backend.app.services.sla import compute_category_sla, count_overdue_related_history
 from backend.app.services.work_orders import (
@@ -211,36 +217,90 @@ def structured_validation_node(
     }
 
 
+def _apply_citizen_resume_edits(
+    session: Session, state: GrievanceState, resume_payload: dict[str, Any]
+) -> GrievanceState:
+    """Merge citizen confirmation updates/edits back into GrievanceState cleanly."""
+    updated: GrievanceState = {**state}
+    if resume_payload.get("description"):
+        updated["description"] = str(resume_payload["description"])
+    if resume_payload.get("category_id"):
+        updated["category_id"] = str(resume_payload["category_id"])
+    if resume_payload.get("subcategory"):
+        updated["subcategory"] = str(resume_payload["subcategory"])
+    if resume_payload.get("location") is not None:
+        loc_str = str(resume_payload["location"])
+        updated["location"] = loc_str
+        if resume_payload.get("taluka") is None and resume_payload.get("locality") is None:
+            parsed_tal, parsed_loc, parsed_fmt = extract_location_components(session, loc_str)
+            if parsed_tal is not None:
+                updated["taluka"] = parsed_tal
+            if parsed_loc is not None:
+                updated["locality"] = parsed_loc
+            if parsed_fmt is not None:
+                updated["location"] = parsed_fmt
+    if resume_payload.get("taluka") is not None:
+        updated["taluka"] = str(resume_payload["taluka"])
+    if resume_payload.get("locality") is not None:
+        updated["locality"] = str(resume_payload["locality"])
+    if resume_payload.get("urgency"):
+        updated["urgency"] = str(resume_payload["urgency"])
+    if "citizen_confirmed" in resume_payload:
+        updated["citizen_confirmed"] = bool(resume_payload["citizen_confirmed"])
+    if "disputed" in resume_payload:
+        updated["disputed"] = bool(resume_payload["disputed"])
+    if "confidence_override" in resume_payload:
+        updated["confidence_override"] = resume_payload["confidence_override"]
+    return updated
+
+
 def citizen_confirmation_node(
     state: GrievanceState,
     session: Session,
     settings: Settings | None = None,
 ) -> GrievanceState:
-    """Node 3: Record citizen confirmation status before policy & official submission."""
-    timer = SpanTimer()
+    """Node 3: Native LangGraph interrupt() for citizen confirmation, then post-edit sync."""
     cfg = settings or get_settings()
-    confirmed = bool(state.get("citizen_confirmed", False))
-    audit_ids = list(state.get("audit_event_ids", []))
+    resume_data = interrupt(
+        {
+            "thread_id": state["thread_id"],
+            "grievance_id": state["grievance_id"],
+            "category_id": state.get("category_id"),
+            "confidence_level": state.get("confidence_level"),
+            "confirmation_required": True,
+        }
+    )
 
+    timer = SpanTimer()
+    working_state = (
+        _apply_citizen_resume_edits(session, state, resume_data)
+        if isinstance(resume_data, dict)
+        else dict(state)
+    )
+    # Re-validate after citizen confirmation/edits so category & confidence stay synchronized
+    working_state = structured_validation_node(working_state, session, cfg)
+
+    confirmed = bool(working_state.get("citizen_confirmed", False))
+    audit_ids = list(working_state.get("audit_event_ids", []))
     if confirmed:
         aud_id = _record_audit(
             session,
-            grievance_id=state["grievance_id"],
+            grievance_id=working_state["grievance_id"],
             actor_type="CITIZEN",
-            actor_name=state.get("citizen_id", "demo-citizen"),
+            actor_name=working_state.get("citizen_id", "demo-citizen"),
             action="CITIZEN_CONFIRMATION",
             output_summary=(
-                f"Citizen confirmed draft under {state.get('category_id')} "
-                f"(confidence={state.get('confidence_level')})."
+                f"Citizen confirmed draft under {working_state.get('category_id')} "
+                f"(confidence={working_state.get('confidence_level')})."
             ),
-            confidence=state.get("confidence"),
+            confidence=working_state.get("confidence"),
             policy_result="CONFIRMED_FOR_POLICY_CHECK",
         )
         audit_ids.append(aud_id)
 
     trace = TraceSession.load_or_create(
-        grievance_id=state["grievance_id"],
-        trace_id=state.get("trace_id"),
+        grievance_id=working_state["grievance_id"],
+        trace_id=working_state.get("trace_id"),
         settings=cfg,
     )
     trace.record_span(
@@ -250,7 +310,7 @@ def citizen_confirmation_node(
     )
 
     return {
-        **state,
+        **working_state,
         "citizen_confirmed": confirmed,
         "audit_event_ids": audit_ids,
     }
@@ -332,342 +392,26 @@ def policy_gate_node(
     }
 
 
-def _persist_grievance_record(
-    session: Session, state: GrievanceState, *, status: str
-) -> Grievance:
-    sub_dt = datetime.fromisoformat(
-        state.get("submission_date") or datetime.now(UTC).isoformat()
-    )
-    due_raw = state.get("due_date")
-    due_dt = datetime.fromisoformat(due_raw) if due_raw else None
-    row = session.get(Grievance, state["grievance_id"])
-    if row is None:
-        row = Grievance(grievance_id=state["grievance_id"])
-        session.add(row)
-
-    row.citizen_id = state.get("citizen_id", "demo-citizen")
-    row.original_text = state["original_text"]
-    row.language = state.get("language", "en")
-    row.description = state.get("description", state["original_text"])
-    row.category_id = state.get("category_id")
-    row.subcategory = state.get("subcategory")
-    row.department_id = state.get("department_id")
-    row.taluka = state.get("taluka")
-    row.locality = state.get("locality")
-    row.location = state.get("location")
-    row.urgency = state.get("urgency", "MEDIUM")
-    row.priority = state.get("priority", "MEDIUM")
-    row.sentiment = state.get("sentiment", "CONCERNED")
-    row.affected_scope = state.get("affected_scope", "LOCALITY")
-    row.confidence = state.get("confidence")
-    row.confidence_level = state.get("confidence_level", "INVALID")
-    row.missing_information = list(state.get("missing_information", []))
-    row.sensitive = bool(state.get("sensitive", False))
-    row.identity_hiding = bool(state.get("identity_hiding", False))
-    row.auto_resolution_allowed = bool(state.get("auto_resolution_allowed", False))
-    row.policy_decision = state.get("policy_decision", "PENDING")
-    row.policy_reason = state.get("policy_reason", "")
-    row.human_review_required = bool(state.get("human_review_required", True))
-    row.citizen_confirmed = bool(state.get("citizen_confirmed", False))
-    row.disputed = bool(state.get("disputed", False))
-    row.department_assigned = state.get("department_assigned")
-    row.work_order_created = bool(state.get("work_order_created", False))
-    row.sla_days = state.get("sla_days")
-    row.submission_date = sub_dt
-    row.due_date = due_dt
-    row.sla_risk = state.get("sla_risk")
-    row.status = status
-    row.audit_event_ids = list(state.get("audit_event_ids", []))
-    row.retrieved_evidence_snapshot = [
-        {
-            "grievance_id": c.get("grievance_id"),
-            "source_type": c.get("source_type"),
-            "similarity": c.get("similarity"),
-            "category_id": c.get("category_id"),
-        }
-        for c in state.get("retrieved_cases", [])
-    ]
-    row.trace_id = state.get("trace_id")
-    row.thread_id = state.get("thread_id")
-    row.data_origin = "SYNTHETIC_DEMO"
-    session.flush()
-    return row
-
-
-def human_review_node(
-    state: GrievanceState,
-    session: Session,
-    settings: Settings | None = None,
-) -> GrievanceState:
-    """Route sensitive, identity-hiding, low/invalid confidence, disputed, or duplicate cases."""
-    timer = SpanTimer()
-    cfg = settings or get_settings()
-    grievance_id = state["grievance_id"]
-    audit_ids = list(state.get("audit_event_ids", []))
-
-    sub_dt = datetime.fromisoformat(
-        state.get("submission_date") or datetime.now(UTC).isoformat()
-    )
-    due_dt_str = state.get("due_date")
-    sla_risk = state.get("sla_risk")
-    sla_days = state.get("sla_days")
-    due_dt: datetime | None = datetime.fromisoformat(due_dt_str) if due_dt_str else None
-
-    if due_dt is None and state.get("category_id"):
-        sla_info = compute_category_sla(
-            session,
-            category_id=state.get("category_id"),
-            submission_date=sub_dt,
-            fallback_sla_days=int(sla_days or 5),
-        )
-        sla_days = sla_info["sla_days"]
-        due_dt = sla_info["due_date"]
-        sla_risk = sla_info["sla_risk"]
-        due_dt_str = due_dt.isoformat()
-
-    final_status = (
-        "AWAITING_CONFIRMATION"
-        if state.get("policy_decision") == "AWAITING_CITIZEN_CONFIRMATION"
-        else "HUMAN_REVIEW_REQUIRED"
-    )
-    possible_dups = list(state.get("possible_duplicates", []))
-    max_dup = float(state.get("duplicate_score", 0.0))
-    if (
-        not possible_dups
-        and final_status == "HUMAN_REVIEW_REQUIRED"
-        and not bool(state.get("sensitive", False))
-        and not bool(state.get("identity_hiding", False))
-    ):
-        possible_dups, max_dup = detect_duplicate_candidates(
-            session,
-            new_grievance_id=grievance_id,
-            complaint_text=state.get("description") or state["original_text"],
-            category_id=state.get("category_id"),
-            taluka=state.get("taluka"),
-            locality=state.get("locality"),
-            submission_date=sub_dt,
-            top_k=5,
-            settings=cfg,
-        )
-
-    # Persist parent grievance row first so FK constraints on review_queue & sla_predictions succeed
-    state_for_save: GrievanceState = {
-        **state,
-        "possible_duplicates": possible_dups,
-        "duplicate_score": max_dup,
-        "sla_days": sla_days,
-        "due_date": due_dt_str,
-        "sla_risk": sla_risk,
-        "work_order_created": False,
-        "status": final_status,
-    }
-    _persist_grievance_record(session, state_for_save, status=final_status)
-
-    _persist_duplicates_and_alerts(session, state_for_save, audit_ids)
-
-    if sla_days and due_dt is not None:
-        remaining = (due_dt - datetime.now(UTC)).total_seconds() / 86400.0
-        session.add(
-            SlaPrediction(
-                id=f"SLA-{uuid4().hex[:12].upper()}",
-                grievance_id=grievance_id,
-                category_id=state.get("category_id"),
-                sla_days=int(sla_days),
-                submission_date=sub_dt,
-                due_date=due_dt,
-                remaining_days=round(remaining, 2),
-                sla_risk=sla_risk or "AT_RISK",
-                is_recommendation=True,
-            )
-        )
-
-    index_live_grievance_embedding(
-        session,
-        grievance_id=grievance_id,
-        text=state.get("description", state["original_text"]),
-        category_id=state.get("category_id"),
-        taluka=state.get("taluka"),
-        locality=state.get("locality"),
-        submission_date=sub_dt.date(),
-        status=final_status,
-        sensitive=bool(state.get("sensitive", False)),
-        identity_hiding=bool(state.get("identity_hiding", False)),
-        settings=cfg,
-    )
-
-    existing_review = (
-        session.query(ReviewQueueItem)
-        .filter(ReviewQueueItem.grievance_id == grievance_id)
-        .one_or_none()
-    )
-    if existing_review is None and final_status == "HUMAN_REVIEW_REQUIRED":
-        session.add(
-            ReviewQueueItem(
-                id=f"REV-{uuid4().hex[:12].upper()}",
-                grievance_id=grievance_id,
-                reason=state.get("policy_reason", "Human review required by policy gate."),
-                priority=state.get("priority", "HIGH"),
-                sensitive=bool(state.get("sensitive", False)),
-                identity_hiding=bool(state.get("identity_hiding", False)),
-                confidence=state.get("confidence"),
-                confidence_level=state.get("confidence_level", "INVALID"),
-                review_status="PENDING",
-            )
-        )
-
-    aud_id = _record_audit(
-        session,
-        grievance_id=grievance_id,
-        actor_type="AI_SYSTEM_DEMO",
-        actor_name="langgraph-human-review-router",
-        model_name=state.get("model_name"),
-        action="ROUTE_TO_HUMAN_REVIEW",
-        output_summary=(
-            f"Queued for mandatory human review ({final_status}). "
-            "No automatic work order or auto-closure permitted."
-        ),
-        confidence=state.get("confidence"),
-        policy_result=state.get("policy_decision"),
-        tool_name="create_mock_work_order",
-        tool_result="BLOCKED_BY_POLICY_HUMAN_REVIEW_REQUIRED",
-    )
-    audit_ids.append(aud_id)
-    if final_status == "HUMAN_REVIEW_REQUIRED":
-        dept_hr = (
-            session.get(DepartmentDirectory, state["department_id"])
-            if state.get("department_id")
-            else None
-        )
-        record_simulated_notification(
-            session,
-            grievance_id=grievance_id,
-            department=dept_hr,
-            message_summary=(
-                f"Simulated officer review alert for {grievance_id} ({final_status}). "
-                "Sensitive content withheld; external channels NOT contacted."
-            ),
-        )
-
-    row = session.get(Grievance, grievance_id)
-    if row is not None:
-        row.audit_event_ids = audit_ids
-    session.commit()
-    get_cache().invalidate_prefix("hotspots:", settings=cfg)
-
-    trace = TraceSession.load_or_create(
-        grievance_id=grievance_id,
-        trace_id=state.get("trace_id"),
-        settings=cfg,
-    )
-    trace.record_span(
-        "routing",
-        latency_ms=timer.elapsed_ms(),
-        attributes={
-            "route": "human_review_node",
-            "department_id": state.get("department_id"),
-            "human_review_required": True,
-        },
-    )
-    trace.record_span(
-        "tool_authorization",
-        latency_ms=0.2,
-        attributes={
-            "tool_name": "create_mock_work_order",
-            "authorized": False,
-            "reason": state.get("policy_decision"),
-        },
-    )
-    trace.record_span(
-        "mock_work_order",
-        latency_ms=0.1,
-        attributes={
-            "work_order_created": False,
-            "blocked": True,
-            "reason": (
-                "Sensitive, uncertain, duplicate, or human-review case "
-                "cannot auto-create work order."
-            ),
-        },
-    )
-    trace.record_span(
-        "final_status",
-        latency_ms=0.2,
-        attributes={
-            "status": final_status,
-            "policy_decision": state.get("policy_decision"),
-            "confidence": state.get("confidence"),
-            "confidence_level": state.get("confidence_level"),
-            "human_override": False,
-        },
-    )
-
-    return {
-        **state_for_save,
-        "human_review_required": True,
-        "work_order_created": False,
-        "audit_event_ids": audit_ids,
-    }
-
-
-def _persist_duplicates_and_alerts(
-    session: Session,
-    state: GrievanceState,
-    audit_ids: list[str],
-) -> None:
-    """Persist duplicate relationships (no merge) and create audit alerts if warranted."""
-    grievance_id = state["grievance_id"]
-    for dup in state.get("possible_duplicates", []):
-        alert_level = str(dup.get("alert_level", "NONE"))
-        if alert_level == "NONE":
-            continue
-        dup_id = f"DUP-{uuid4().hex[:12].upper()}"
-        session.add(
-            GrievanceDuplicate(
-                id=dup_id,
-                new_grievance_id=grievance_id,
-                related_grievance_id=str(dup["related_grievance_id"]),
-                related_source_type=str(dup.get("related_source_type", "history")),
-                duplicate_score=float(dup.get("duplicate_score", 0.0)),
-                text_similarity=float(dup.get("text_similarity", 0.0)),
-                location_similarity=float(dup.get("location_similarity", 0.0)),
-                time_proximity=float(dup.get("time_proximity", 0.0)),
-                alert_level=alert_level,
-                review_status=str(dup.get("review_status", "PENDING_REVIEW")),
-                note=str(dup.get("note", "Preserved both grievance IDs; no silent merge.")),
-            )
-        )
-        aud_id = _record_audit(
-            session,
-            grievance_id=grievance_id,
-            actor_type="AI_SYSTEM_DEMO",
-            actor_name="duplicate-detector",
-            action="CREATE_DUPLICATE_ALERT",
-            output_summary=(
-                f"{alert_level} against {dup['related_grievance_id']} "
-                f"(score={dup['duplicate_score']}). Both grievance IDs preserved; no silent merge."
-            ),
-            confidence=state.get("confidence"),
-            policy_result=state.get("policy_decision"),
-            tool_name="create_duplicate_alert",
-            tool_result=f"CREATED:{dup_id}",
-        )
-        audit_ids.append(aud_id)
-
-
 def retrieval_node(
     state: GrievanceState,
     session: Session,
     settings: Settings | None = None,
 ) -> GrievanceState:
-    """Hybrid Case Memory / RAG retrieval (supporting evidence only)."""
+    """Node 5: Hybrid Case Memory / RAG retrieval (supporting evidence only)."""
     timer = SpanTimer()
     cfg = settings or get_settings()
+    is_protected = bool(state.get("sensitive") or state.get("identity_hiding"))
+    query_text = (
+        f"{state.get('subcategory') or ''} {state.get('taluka') or ''}".strip()
+        if is_protected
+        else (state.get("description") or state["original_text"])
+    )
     cases = retrieve_supporting_cases(
         session,
-        query_text=state.get("description") or state["original_text"],
+        query_text=query_text or state["original_text"],
         category_id=state.get("category_id"),
-        taluka=state.get("taluka"),
-        locality=state.get("locality"),
+        taluka=None if is_protected else state.get("taluka"),
+        locality=None if is_protected else state.get("locality"),
         top_k=5,
         exclude_grievance_id=state["grievance_id"],
         settings=cfg,
@@ -689,10 +433,7 @@ def retrieval_node(
             "note": "Supporting evidence only. Not a final decision.",
         },
     )
-    return {
-        **state,
-        "retrieved_cases": cases,
-    }
+    return {**state, "retrieved_cases": cases}
 
 
 def duplicate_detection_node(
@@ -700,30 +441,47 @@ def duplicate_detection_node(
     session: Session,
     settings: Settings | None = None,
 ) -> GrievanceState:
-    """Compute duplicate score = 0.60*text + 0.25*location + 0.15*time without merging."""
+    """Node 6: Non-destructive duplicate scoring + chronic cluster-surge escalation."""
     timer = SpanTimer()
     cfg = settings or get_settings()
+    is_protected = bool(state.get("sensitive") or state.get("identity_hiding"))
     sub_dt = datetime.fromisoformat(
         state.get("submission_date") or datetime.now(UTC).isoformat()
     )
-    matches, max_score = detect_duplicate_candidates(
-        session,
-        new_grievance_id=state["grievance_id"],
-        complaint_text=state.get("description") or state["original_text"],
-        category_id=state.get("category_id"),
-        taluka=state.get("taluka"),
-        locality=state.get("locality"),
-        submission_date=sub_dt,
-        top_k=5,
-        settings=cfg,
-    )
+
+    if is_protected:
+        matches: list[dict[str, object]] = []
+        max_score = 0.0
+        surge = False
+        surge_count = 0
+    else:
+        matches, max_score = detect_duplicate_candidates(
+            session,
+            new_grievance_id=state["grievance_id"],
+            complaint_text=state.get("description") or state["original_text"],
+            category_id=state.get("category_id"),
+            taluka=state.get("taluka"),
+            locality=state.get("locality"),
+            submission_date=sub_dt,
+            top_k=5,
+            settings=cfg,
+        )
+        surge, surge_count = detect_cluster_surge(
+            session,
+            matches=matches,
+            category_id=state.get("category_id"),
+            locality=state.get("locality"),
+            submission_date=sub_dt,
+        )
 
     policy_decision = state.get("policy_decision", "ROUTINE_ELIGIBLE")
     policy_reason = state.get("policy_reason", "")
     human_review_required = bool(state.get("human_review_required", False))
     officer_recommended = bool(state.get("officer_review_recommended", False))
+    priority = state.get("priority", "MEDIUM")
+    audit_ids = list(state.get("audit_event_ids", []))
 
-    if max_score >= 0.85:
+    if max_score >= 0.85 and policy_decision in {"ROUTINE_ELIGIBLE", "OFFICER_REVIEW_RECOMMENDED"}:
         policy_decision = "DUPLICATE_ALERT_HUMAN_REVIEW"
         policy_reason = (
             f"{policy_reason} Probable duplicate detected (score={max_score:.2f} >= 0.85); "
@@ -738,6 +496,27 @@ def duplicate_detection_node(
             "officer review recommended while preserving both grievance IDs."
         ).strip()
 
+    if surge:
+        rank = {"LOW": 0, "MEDIUM": 1, "HIGH": 2, "CRITICAL": 3}
+        if rank.get(priority, 1) < 2:
+            priority = "HIGH"
+        aud_id = _record_audit(
+            session,
+            grievance_id=state["grievance_id"],
+            actor_type="AI_SYSTEM_DEMO",
+            actor_name="cluster-surge-detector",
+            action="CLUSTER_SURGE_ALERT",
+            output_summary=(
+                f"Detected {surge_count} recent grievances in same locality/category (30d window); "
+                f"escalated priority to {priority}."
+            ),
+            confidence=state.get("confidence"),
+            policy_result=policy_decision,
+            tool_name="detect_cluster_surge",
+            tool_result=f"SURGE:{surge_count}",
+        )
+        audit_ids.append(aud_id)
+
     trace = TraceSession.load_or_create(
         grievance_id=state["grievance_id"],
         trace_id=state.get("trace_id"),
@@ -750,6 +529,7 @@ def duplicate_detection_node(
             "duplicate_score": max_score,
             "possible_duplicate_ids": [str(m["related_grievance_id"]) for m in matches],
             "alert_levels": [str(m["alert_level"]) for m in matches],
+            "cluster_surge": surge,
             "silent_merge_prevented": True,
         },
     )
@@ -761,6 +541,8 @@ def duplicate_detection_node(
         "policy_reason": policy_reason,
         "human_review_required": human_review_required,
         "officer_review_recommended": officer_recommended,
+        "priority": priority,
+        "audit_event_ids": audit_ids,
     }
 
 
@@ -769,7 +551,7 @@ def sla_prediction_node(
     session: Session,
     settings: Settings | None = None,
 ) -> GrievanceState:
-    """Compute SLA due date and risk from category_master.sla_days."""
+    """Node 7: Compute SLA due date and risk from category_master.sla_days."""
     timer = SpanTimer()
     cfg = settings or get_settings()
     sub_dt = datetime.fromisoformat(
@@ -835,12 +617,111 @@ def sla_prediction_node(
     }
 
 
+def human_review_node(
+    state: GrievanceState,
+    session: Session,
+    settings: Settings | None = None,
+) -> GrievanceState:
+    """Node 8A: Route sensitive, uncertain, unconfirmed, disputed, or duplicate cases."""
+    timer = SpanTimer()
+    cfg = settings or get_settings()
+    grievance_id = state["grievance_id"]
+    audit_ids = list(state.get("audit_event_ids", []))
+
+    final_status = (
+        "AWAITING_CONFIRMATION"
+        if state.get("policy_decision") == "AWAITING_CITIZEN_CONFIRMATION"
+        else "HUMAN_REVIEW_REQUIRED"
+    )
+
+    aud_id = _record_audit(
+        session,
+        grievance_id=grievance_id,
+        actor_type="AI_SYSTEM_DEMO",
+        actor_name="langgraph-human-review-router",
+        model_name=state.get("model_name"),
+        action="ROUTE_TO_HUMAN_REVIEW",
+        output_summary=(
+            f"Queued for mandatory human review ({final_status}). "
+            "No automatic work order or auto-closure permitted."
+        ),
+        confidence=state.get("confidence"),
+        policy_result=state.get("policy_decision"),
+        tool_name="create_mock_work_order",
+        tool_result="BLOCKED_BY_POLICY_HUMAN_REVIEW_REQUIRED",
+    )
+    audit_ids.append(aud_id)
+
+    if final_status == "HUMAN_REVIEW_REQUIRED":
+        dept_hr = (
+            session.get(DepartmentDirectory, state["department_id"])
+            if state.get("department_id")
+            else None
+        )
+        record_simulated_notification(
+            session,
+            grievance_id=grievance_id,
+            department=dept_hr,
+            message_summary=(
+                f"Simulated officer review alert for {grievance_id} ({final_status}). "
+                "Sensitive content withheld; external channels NOT contacted."
+            ),
+        )
+
+    trace = TraceSession.load_or_create(
+        grievance_id=grievance_id,
+        trace_id=state.get("trace_id"),
+        settings=cfg,
+    )
+    trace.record_span(
+        "routing",
+        latency_ms=timer.elapsed_ms(),
+        attributes={
+            "route": "human_review_node",
+            "department_id": state.get("department_id"),
+            "human_review_required": True,
+        },
+    )
+    trace.record_span(
+        "tool_authorization",
+        latency_ms=0.2,
+        attributes={
+            "tool_name": "create_mock_work_order",
+            "authorized": False,
+            "reason": state.get("policy_decision"),
+        },
+    )
+    trace.record_span(
+        "mock_work_order",
+        latency_ms=0.1,
+        attributes={
+            "work_order_created": False,
+            "blocked": True,
+            "reason": (
+                "Sensitive, uncertain, duplicate, or human-review case "
+                "cannot auto-create work order."
+            ),
+        },
+    )
+    return {
+        **state,
+        "human_review_required": True,
+        "officer_review_recommended": bool(
+            state.get("officer_review_recommended")
+            or final_status == "HUMAN_REVIEW_REQUIRED"
+        ),
+        "work_order_created": False,
+        "status": final_status,
+        "audit_event_ids": audit_ids,
+    }
+
+
 def routing_node(
     state: GrievanceState,
     session: Session,
     settings: Settings | None = None,
 ) -> GrievanceState:
-    """Resolve responsible department from DB category_master -> department_directory."""
+    """Node 8B-1: Resolve responsible department from DB category_master -> department_directory."""
     timer = SpanTimer()
     cfg = settings or get_settings()
     cat = session.get(CategoryMaster, state["category_id"]) if state.get("category_id") else None
@@ -879,7 +760,7 @@ def action_node(
     session: Session,
     settings: Settings | None = None,
 ) -> GrievanceState:
-    """Create controlled simulated work order for permitted routine cases only."""
+    """Node 8B-2: Authorize & create simulated work order for cleared routine cases."""
     timer = SpanTimer()
     cfg = settings or get_settings()
     grievance_id = state["grievance_id"]
@@ -899,74 +780,6 @@ def action_node(
     if state.get("officer_review_recommended") and can_create_wo:
         final_status = "ROUTED_OFFICER_REVIEW_RECOMMENDED"
 
-    state_for_save: GrievanceState = {
-        **state,
-        "work_order_created": can_create_wo,
-        "status": final_status,
-    }
-    _persist_grievance_record(session, state_for_save, status=final_status)
-    _persist_duplicates_and_alerts(session, state_for_save, audit_ids)
-
-    if state.get("officer_review_recommended"):
-        existing_rev = (
-            session.query(ReviewQueueItem)
-            .filter(ReviewQueueItem.grievance_id == grievance_id)
-            .one_or_none()
-        )
-        if existing_rev is None:
-            session.add(
-                ReviewQueueItem(
-                    id=f"REV-{uuid4().hex[:12].upper()}",
-                    grievance_id=grievance_id,
-                    reason=state.get(
-                        "policy_reason", "Officer review recommended by AI/duplicate check."
-                    ),
-                    priority=state.get("priority", "MEDIUM"),
-                    sensitive=bool(state.get("sensitive", False)),
-                    identity_hiding=bool(state.get("identity_hiding", False)),
-                    confidence=state.get("confidence"),
-                    confidence_level=state.get("confidence_level", "MEDIUM"),
-                    review_status="PENDING",
-                )
-            )
-
-    sub_dt = datetime.fromisoformat(
-        state.get("submission_date") or datetime.now(UTC).isoformat()
-    )
-    index_live_grievance_embedding(
-        session,
-        grievance_id=grievance_id,
-        text=state.get("description", state["original_text"]),
-        category_id=state.get("category_id"),
-        taluka=state.get("taluka"),
-        locality=state.get("locality"),
-        submission_date=sub_dt.date(),
-        status=final_status,
-        sensitive=bool(state.get("sensitive", False)),
-        identity_hiding=bool(state.get("identity_hiding", False)),
-        settings=cfg,
-    )
-
-    if state.get("sla_days") and state.get("due_date"):
-        sub_dt = datetime.fromisoformat(
-            state.get("submission_date") or datetime.now(UTC).isoformat()
-        )
-        due_dt = datetime.fromisoformat(state["due_date"] or sub_dt.isoformat())
-        remaining = (due_dt - datetime.now(UTC)).total_seconds() / 86400.0
-        session.add(
-            SlaPrediction(
-                id=f"SLA-{uuid4().hex[:12].upper()}",
-                grievance_id=grievance_id,
-                category_id=state.get("category_id"),
-                sla_days=int(state["sla_days"] or 5),
-                submission_date=sub_dt,
-                due_date=due_dt,
-                remaining_days=round(remaining, 2),
-                sla_risk=state.get("sla_risk") or "ON_TRACK",
-                is_recommendation=True,
-            )
-        )
-
     work_order_id: str | None = None
     if can_create_wo:
         cat_id = state.get("category_id")
@@ -984,15 +797,11 @@ def action_node(
             model_name=state.get("model_name"),
             confidence=state.get("confidence"),
             policy_result=state.get("policy_decision"),
+            sensitive=bool(state.get("sensitive", False)),
+            identity_hiding=bool(state.get("identity_hiding", False)),
         )
         if aud_id:
             audit_ids.append(aud_id)
-
-    row = session.get(Grievance, grievance_id)
-    if row is not None:
-        row.audit_event_ids = audit_ids
-    session.commit()
-    get_cache().invalidate_prefix("hotspots:", settings=cfg)
 
     trace = TraceSession.load_or_create(
         grievance_id=grievance_id,
@@ -1018,6 +827,204 @@ def action_node(
             "external_contact_called": False,
         },
     )
+    return {
+        **state,
+        "work_order_created": can_create_wo,
+        "work_order_id": work_order_id,
+        "status": final_status,
+        "audit_event_ids": audit_ids,
+    }
+
+
+def _persist_grievance_record(
+    session: Session, state: GrievanceState, *, status: str
+) -> Grievance:
+    sub_dt = datetime.fromisoformat(
+        state.get("submission_date") or datetime.now(UTC).isoformat()
+    )
+    due_raw = state.get("due_date")
+    due_dt = datetime.fromisoformat(due_raw) if due_raw else None
+    row = session.get(Grievance, state["grievance_id"])
+    if row is None:
+        row = Grievance(grievance_id=state["grievance_id"])
+        session.add(row)
+
+    row.citizen_id = state.get("citizen_id", "demo-citizen")
+    row.original_text = state["original_text"]
+    row.language = state.get("language", "en")
+    row.description = state.get("description", state["original_text"])
+    row.category_id = state.get("category_id")
+    row.subcategory = state.get("subcategory")
+    row.department_id = state.get("department_id")
+    row.taluka = state.get("taluka")
+    row.locality = state.get("locality")
+    row.location = state.get("location")
+    row.urgency = state.get("urgency", "MEDIUM")
+    row.priority = state.get("priority", "MEDIUM")
+    row.sentiment = state.get("sentiment", "CONCERNED")
+    row.affected_scope = state.get("affected_scope", "LOCALITY")
+    row.confidence = state.get("confidence")
+    row.confidence_level = state.get("confidence_level", "INVALID")
+    row.missing_information = list(state.get("missing_information", []))
+    row.sensitive = bool(state.get("sensitive", False))
+    row.identity_hiding = bool(state.get("identity_hiding", False))
+    row.auto_resolution_allowed = bool(state.get("auto_resolution_allowed", False))
+    row.policy_decision = state.get("policy_decision", "PENDING")
+    row.policy_reason = state.get("policy_reason", "")
+    row.human_review_required = bool(state.get("human_review_required", True))
+    row.citizen_confirmed = bool(state.get("citizen_confirmed", False))
+    row.disputed = bool(state.get("disputed", False))
+    row.department_assigned = state.get("department_assigned")
+    row.work_order_created = bool(state.get("work_order_created", False))
+    row.sla_days = state.get("sla_days")
+    row.submission_date = sub_dt
+    row.due_date = due_dt
+    row.sla_risk = state.get("sla_risk")
+    row.status = status
+    row.audit_event_ids = list(state.get("audit_event_ids", []))
+    row.retrieved_evidence_snapshot = [
+        {
+            "grievance_id": c.get("grievance_id"),
+            "source_type": c.get("source_type"),
+            "similarity": c.get("similarity"),
+            "category_id": c.get("category_id"),
+        }
+        for c in state.get("retrieved_cases", [])
+    ]
+    row.trace_id = state.get("trace_id")
+    row.thread_id = state.get("thread_id")
+    row.data_origin = "SYNTHETIC_DEMO"
+    session.flush()
+    return row
+
+
+def _persist_duplicates_and_alerts(
+    session: Session,
+    state: GrievanceState,
+    audit_ids: list[str],
+) -> None:
+    """Persist duplicate relationships (no merge) and create audit alerts if warranted."""
+    grievance_id = state["grievance_id"]
+    for dup in state.get("possible_duplicates", []):
+        alert_level = str(dup.get("alert_level", "NONE"))
+        if alert_level == "NONE":
+            continue
+        dup_id = f"DUP-{uuid4().hex[:12].upper()}"
+        session.add(
+            GrievanceDuplicate(
+                id=dup_id,
+                new_grievance_id=grievance_id,
+                related_grievance_id=str(dup["related_grievance_id"]),
+                related_source_type=str(dup.get("related_source_type", "history")),
+                duplicate_score=float(dup.get("duplicate_score", 0.0)),
+                text_similarity=float(dup.get("text_similarity", 0.0)),
+                location_similarity=float(dup.get("location_similarity", 0.0)),
+                time_proximity=float(dup.get("time_proximity", 0.0)),
+                alert_level=alert_level,
+                review_status=str(dup.get("review_status", "PENDING_REVIEW")),
+                note=str(dup.get("note", "Preserved both grievance IDs; no silent merge.")),
+            )
+        )
+        aud_id = _record_audit(
+            session,
+            grievance_id=grievance_id,
+            actor_type="AI_SYSTEM_DEMO",
+            actor_name="duplicate-detector",
+            action="CREATE_DUPLICATE_ALERT",
+            output_summary=(
+                f"{alert_level} against {dup['related_grievance_id']} "
+                f"(score={dup['duplicate_score']}). Both grievance IDs preserved; no silent merge."
+            ),
+            confidence=state.get("confidence"),
+            policy_result=state.get("policy_decision"),
+            tool_name="create_duplicate_alert",
+            tool_result=f"CREATED:{dup_id}",
+        )
+        audit_ids.append(aud_id)
+
+
+def persist_and_finalize_node(
+    state: GrievanceState,
+    session: Session,
+    settings: Settings | None = None,
+) -> GrievanceState:
+    """Node 9: Single converging finalizer persisting record, review queue, SLA, RAG & trace."""
+    cfg = settings or get_settings()
+    grievance_id = state["grievance_id"]
+    final_status = state.get("status", "HUMAN_REVIEW_REQUIRED")
+    audit_ids = list(state.get("audit_event_ids", []))
+    sub_dt = datetime.fromisoformat(
+        state.get("submission_date") or datetime.now(UTC).isoformat()
+    )
+
+    row = _persist_grievance_record(session, state, status=final_status)
+    _persist_duplicates_and_alerts(session, state, audit_ids)
+
+    if state.get("sla_days") and state.get("due_date"):
+        due_dt = datetime.fromisoformat(str(state["due_date"]))
+        remaining = (due_dt - datetime.now(UTC)).total_seconds() / 86400.0
+        session.add(
+            SlaPrediction(
+                id=f"SLA-{uuid4().hex[:12].upper()}",
+                grievance_id=grievance_id,
+                category_id=state.get("category_id"),
+                sla_days=int(state["sla_days"] or 5),
+                submission_date=sub_dt,
+                due_date=due_dt,
+                remaining_days=round(remaining, 2),
+                sla_risk=state.get("sla_risk") or "ON_TRACK",
+                is_recommendation=True,
+            )
+        )
+
+    needs_review_row = (
+        final_status == "HUMAN_REVIEW_REQUIRED" or bool(state.get("officer_review_recommended"))
+    )
+    if needs_review_row:
+        existing_rev = session.scalars(
+            select(ReviewQueueItem).where(ReviewQueueItem.grievance_id == grievance_id)
+        ).one_or_none()
+        if existing_rev is None:
+            session.add(
+                ReviewQueueItem(
+                    id=f"REV-{uuid4().hex[:12].upper()}",
+                    grievance_id=grievance_id,
+                    reason=state.get("policy_reason", "Human review required by policy gate."),
+                    priority=state.get("priority", "HIGH"),
+                    sensitive=bool(state.get("sensitive", False)),
+                    identity_hiding=bool(state.get("identity_hiding", False)),
+                    confidence=state.get("confidence"),
+                    confidence_level=state.get("confidence_level", "INVALID"),
+                    review_status="PENDING",
+                )
+            )
+
+    cat = session.get(CategoryMaster, state["category_id"]) if state.get("category_id") else None
+    index_live_grievance_embedding(
+        session,
+        grievance_id=grievance_id,
+        text=state.get("description", state["original_text"]),
+        category_id=state.get("category_id"),
+        category=cat.category if cat else None,
+        subcategory=state.get("subcategory"),
+        taluka=state.get("taluka"),
+        locality=state.get("locality"),
+        submission_date=sub_dt.date(),
+        status=final_status,
+        sensitive=bool(state.get("sensitive", False)),
+        identity_hiding=bool(state.get("identity_hiding", False)),
+        settings=cfg,
+    )
+
+    row.audit_event_ids = audit_ids
+    session.commit()
+    get_cache().invalidate_prefix("hotspots:", settings=cfg)
+
+    trace = TraceSession.load_or_create(
+        grievance_id=grievance_id,
+        trace_id=state.get("trace_id"),
+        settings=cfg,
+    )
     trace.record_span(
         "final_status",
         latency_ms=0.2,
@@ -1029,26 +1036,18 @@ def action_node(
             "human_override": False,
         },
     )
-
-    return {
-        **state_for_save,
-        "work_order_id": work_order_id,
-        "audit_event_ids": audit_ids,
-    }
+    trace.finish()
+    return {**state, "audit_event_ids": audit_ids}
 
 
-def route_after_policy(state: GrievanceState) -> str:
-    """Conditional edge out of policy_gate_node."""
-    if state.get("policy_decision") in {"ROUTINE_ELIGIBLE", "OFFICER_REVIEW_RECOMMENDED"}:
-        return "retrieval_node"
+def route_after_enrichment(state: GrievanceState) -> str:
+    """Conditional edge routing cleared routine cases vs mandatory human review."""
+    if (
+        state.get("policy_decision") in {"ROUTINE_ELIGIBLE", "OFFICER_REVIEW_RECOMMENDED"}
+        and float(state.get("duplicate_score", 0.0)) < 0.85
+    ):
+        return "routing_node"
     return "human_review_node"
-
-
-def route_after_duplicate(state: GrievanceState) -> str:
-    """Conditional edge out of duplicate_detection_node."""
-    if float(state.get("duplicate_score", 0.0)) >= 0.85:
-        return "human_review_node"
-    return "sla_prediction_node"
 
 
 def serialize_state_for_checkpoint(state: GrievanceState) -> dict[str, Any]:

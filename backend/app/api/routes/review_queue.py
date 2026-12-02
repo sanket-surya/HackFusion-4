@@ -56,6 +56,8 @@ def _to_out(
         category_id=grievance.category_id if grievance else None,
         subcategory=grievance.subcategory if grievance else None,
         department_id=grievance.department_id if grievance else None,
+        sentiment=grievance.sentiment if grievance else None,
+        affected_scope=grievance.affected_scope if grievance else None,
         redacted_summary=summary,
         policy_reason=grievance.policy_reason if grievance else item.reason,
         sla_risk=grievance.sla_risk if grievance else None,
@@ -222,6 +224,8 @@ def act_on_review_item(
                 confidence=grievance.confidence,
                 policy_result=grievance.policy_decision,
                 grievance=grievance,
+                sensitive=grievance.sensitive,
+                identity_hiding=grievance.identity_hiding,
             )
             grievance.work_order_created = True
             grievance.human_review_required = False

@@ -126,9 +126,9 @@ def _parse_bool(val: Any) -> bool:
 def validate_datasets(root: Path = PROJECT_ROOT) -> dict[str, Any]:
     """Load, validate columns, uniqueness, joins, and safety invariants across all 3 CSVs."""
     paths = resolve_dataset_paths(root)
-    dept_df = pd.read_csv(paths["departments"])
-    cat_df = pd.read_csv(paths["categories"])
-    hist_df = pd.read_csv(paths["history"])
+    dept_df = pd.read_csv(paths["departments"], encoding="utf-8-sig")
+    cat_df = pd.read_csv(paths["categories"], encoding="utf-8-sig")
+    hist_df = pd.read_csv(paths["history"], encoding="utf-8-sig")
 
     for key, df in (("departments", dept_df), ("categories", cat_df), ("history", hist_df)):
         missing = REQUIRED_COLUMNS[key] - set(df.columns)
