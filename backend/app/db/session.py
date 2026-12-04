@@ -1,4 +1,4 @@
-"""Database engine, Neon/SQLite session factory, and schema initialization."""
+"""Database engine, SQLite/PostgreSQL session factory, and schema initialization."""
 
 from __future__ import annotations
 
@@ -15,20 +15,11 @@ _sessionmaker_cache: dict[str, sessionmaker[Session]] = {}
 
 
 def _build_engine_kwargs(url: str) -> dict[str, object]:
-    """Configure SQLite pragmas or Neon Serverless Postgres (-pooler) connection options."""
+    """Configure SQLite pragmas or standard PostgreSQL connection pooling options."""
     kwargs: dict[str, object] = {"pool_pre_ping": True, "future": True}
     if url.startswith("sqlite"):
         kwargs["connect_args"] = {"check_same_thread": False}
         return kwargs
-
-    connect_args: dict[str, object] = {}
-    if url.startswith("postgresql") and "sslmode=" not in url:
-        connect_args["sslmode"] = "require"
-    if "-pooler" in url:
-        # Neon PgBouncer transaction-pooler requires disabling psycopg server prepared statements
-        connect_args["prepare_threshold"] = None
-    if connect_args:
-        kwargs["connect_args"] = connect_args
 
     kwargs["pool_recycle"] = 300
     kwargs["pool_size"] = 5
@@ -52,17 +43,6 @@ def get_engine(settings: Settings | None = None) -> Engine:
             cursor.execute("PRAGMA foreign_keys=ON")
             cursor.close()
 
-    _engine_cache[url] = engine
-    return engine
-
-
-def get_direct_engine(settings: Settings | None = None) -> Engine:
-    """Return engine targeting direct (non-pooler) URL for DDL / Alembic migrations."""
-    cfg = settings or get_settings()
-    url = cfg.resolved_direct_database_url
-    if url in _engine_cache:
-        return _engine_cache[url]
-    engine = create_engine(url, **_build_engine_kwargs(url))
     _engine_cache[url] = engine
     return engine
 
@@ -118,7 +98,7 @@ def _ensure_additive_columns(engine: Engine) -> None:
 def init_db(settings: Settings | None = None) -> None:
     """Create pgvector extension (on Postgres) and all tables cleanly (idempotent)."""
     cfg = settings or get_settings()
-    engine = get_direct_engine(cfg) if cfg.is_postgres else get_engine(cfg)
+    engine = get_engine(cfg)
     if cfg.is_postgres:
         with engine.begin() as conn:
             conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))

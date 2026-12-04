@@ -1,7 +1,7 @@
 # Submission Checklist — HackFusion 4.0
 
 - [x] **Six Official Agentic AI Capabilities Implemented**
-  - [x] Conversational Intake (`backend/app/services/intake_llm.py`, `POST /api/intake/draft`, `/citizen` UI)
+  - [x] Conversational Intake (`backend/app/services/intake_llm.py`, `POST /api/intake/draft`, `POST /api/intake/voice`)
   - [x] Safety and Policy Enforcement (`backend/app/policy/confidence.py`, `backend/app/policy/rules.py`)
   - [x] Case Memory / RAG (`backend/app/services/rag.py` with `"Supporting evidence only. Not a final decision."`)
   - [x] Duplicate Detection and Grouping (`backend/app/services/duplicates.py` preserving all IDs; never silently merging)
@@ -15,14 +15,13 @@
   - [x] Sensitive & identity-hiding complaints never auto-closed and always route to `HUMAN_REVIEW_REQUIRED`
   - [x] Low, missing, malformed, and out-of-range confidence values route to `HUMAN_REVIEW_REQUIRED`
   - [x] Citizen confirmation required before submission; disputes queue human review
-  - [x] Sensitive text and locations masked in public/citizen API projections and `/track` UI
+  - [x] Sensitive text and locations masked in public/citizen API projections (`GET /api/grievances`, `GET /api/intake/status/{grievance_id}`)
   - [x] Zero real external emails or webhooks contacted
   - [x] Zero chain-of-thought stored in `audit_logs` or traces
-- [x] **Observability, Database & Frontend**
-  - [x] Langfuse tracing wrapper with sanitized local trace fallback (`backend/app/observability/langfuse_client.py`)
-  - [x] Supabase PostgreSQL + pgvector + RLS SQL migrations (`db/migrations/001_init_schema.sql`, `db/migrations/002_rls_and_indexes.sql`)
-  - [x] Next.js + TypeScript + Tailwind CSS frontend (`/`, `/citizen`, `/track`, `/officer`) with persistent synthetic-demo disclaimer banners
+- [x] **Observability, Database & API**
+  - [x] Langfuse v5 OTel tracing wrapper with sanitized local trace fallback (`backend/app/observability/langfuse_client.py`)
+  - [x] PostgreSQL + pgvector + session-GUC RLS SQL migrations (`db/migrations/001_init_schema.sql`, `db/migrations/002_rls_and_indexes.sql`) and Alembic (`backend/alembic/`) with local SQLite default
 - [x] **Verification & Documentation**
-  - [x] `.env.example` and `frontend/.env.example` provided; zero secrets committed
-  - [x] `pytest` (14/14 passing), `ruff`, `mypy --no-incremental`, `tsc --noEmit`, `next build`, and `scripts/run_demos.py` all verified after final code edit
+  - [x] `.env.example` provided; zero secrets committed
+  - [x] `pytest` (`21 passed`), `ruff`, `backend.app.evals.run_evals` (`4/4` passing), and `scripts/run_demos.py` (Scenarios A/B/C) verified for the backend-only submission
   - [x] Complete documentation suite (`README.md`, `ARCHITECTURE.md`, `SAFETY_AND_RESPONSIBLE_AI.md`, `DATASET_USAGE.md`, `API_DOCUMENTATION.md`, `DEMO_SCRIPT.md`, `TEST_REPORT.md`, `LIMITATIONS.md`) and `.github/workflows/ci.yml`

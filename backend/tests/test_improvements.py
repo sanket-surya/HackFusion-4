@@ -1,4 +1,4 @@
-"""Tests for Neon readiness, security hardening, unified LangGraph, RRF, breakers, and evals."""
+"""Tests for PostgreSQL/SQLite, security hardening, LangGraph, RRF, breakers, and evals."""
 
 from __future__ import annotations
 
@@ -65,24 +65,17 @@ def test_dual_model_failover_chain_and_per_provider_breakers() -> None:
     get_settings.cache_clear()
 
 
-def test_neon_config_and_sql_checkpoint_resume_across_instances(tmp_path: Path) -> None:
-    pool_url = (
-        "postgresql+psycopg://u:p@ep-cool-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require"
-    )
-    direct_url = (
-        "postgresql+psycopg://u:p@ep-cool.us-east-2.aws.neon.tech/neondb?sslmode=require"
-    )
-    test_secret = "neon-jwt-secret-32-chars-minimum!!"  # noqa: S105
-    neon_cfg = Settings(
-        database_url=pool_url,
-        database_direct_url=direct_url,
+def test_postgres_url_and_sql_checkpoint_resume_across_instances(tmp_path: Path) -> None:
+    pg_url = "postgresql+psycopg://u:p@localhost:5432/grievances"
+    test_secret = "pg-jwt-secret-32-chars-minimum!!"  # noqa: S105
+    pg_cfg = Settings(
+        database_url=pg_url,
         jwt_secret=test_secret,
         local_data_dir=str(tmp_path),
     )
-    assert neon_cfg.is_postgres is True
-    assert neon_cfg.is_neon_pooler is True
-    assert "-pooler" not in neon_cfg.resolved_direct_database_url
-    assert neon_cfg.resolved_jwt_secret == test_secret
+    assert pg_cfg.is_postgres is True
+    assert pg_cfg.resolved_database_url == pg_url
+    assert pg_cfg.resolved_jwt_secret == test_secret
 
     # Verify SqlAlchemyCheckpointSaver hydrates from SQLite/Postgres across fresh saver instances
     db_path = tmp_path / "ckpt_restart.db"

@@ -1,5 +1,5 @@
 -- ==============================================================================
--- HackFusion 4.0 — Indexes, Full-Text Search, Public Safe View & Neon GUC RLS
+-- HackFusion 4.0 — Indexes, Full-Text Search, Public Safe View & Session-GUC RLS
 -- ==============================================================================
 
 -- Hybrid RAG & Operational Indexes
@@ -59,7 +59,7 @@ SELECT
     created_at
 FROM grievances;
 
--- Enable Row Level Security using Neon-compatible transaction-local session GUCs
+-- Enable Row Level Security using transaction-local PostgreSQL session GUCs
 -- FastAPI / DB session sets: SET LOCAL app.user_id = '...'; SET LOCAL app.user_role = '...';
 ALTER TABLE grievances ENABLE ROW LEVEL SECURITY;
 ALTER TABLE review_queue ENABLE ROW LEVEL SECURITY;

@@ -1,4 +1,4 @@
-"""Hybrid Case Memory / RAG retrieval (Neon SQL RRF + SQLite fallback; evidence only)."""
+"""Hybrid Case Memory / RAG retrieval (PostgreSQL SQL RRF + SQLite fallback; evidence only)."""
 
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ def _postgres_rrf_candidate_ids(
     query_text: str,
     limit: int,
 ) -> list[str] | None:
-    """Execute Neon pgvector HNSW + GIN tsvector Reciprocal Rank Fusion (RRF) CTE."""
+    """Execute PostgreSQL pgvector HNSW + GIN tsvector Reciprocal Rank Fusion (RRF) CTE."""
     vec_literal = "[" + ",".join(f"{x:.6f}" for x in query_vec) + "]"
     sql = text(
         """

@@ -50,7 +50,7 @@ def test_jwt_auth_enforced_when_demo_auth_disabled(
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("LLM_PROVIDER", "mock")
     monkeypatch.setenv("DEMO_AUTH_ENABLED", "false")
-    monkeypatch.setenv("SUPABASE_JWT_SECRET", secret)
+    monkeypatch.setenv("JWT_SECRET", secret)
     get_settings.cache_clear()
 
     app = create_app()

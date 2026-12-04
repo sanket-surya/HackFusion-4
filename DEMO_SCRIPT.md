@@ -1,6 +1,6 @@
 # HackFusion 4.0 — Live Demo Script
 
-> **Backend stack:** FastAPI · Unified LangGraph (`interrupt()` / `Command`) · Langfuse v5 (OTEL + Prompt Registry) · SQLAlchemy 2.0 + Alembic · Neon PostgreSQL (`pgvector` + FTS RRF) / SQLite demo
+> **Backend stack:** FastAPI · Unified LangGraph (`interrupt()` / `Command`) · Langfuse v5 (OTEL + Prompt Registry) · SQLAlchemy 2.0 + Alembic · PostgreSQL (`pgvector` + FTS RRF) / SQLite demo
 
 ---
 

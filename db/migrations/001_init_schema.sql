@@ -1,5 +1,5 @@
 -- ==============================================================================
--- HackFusion 4.0 — Neon PostgreSQL + pgvector Schema Migration 001
+-- HackFusion 4.0 — PostgreSQL + pgvector Schema Migration 001
 -- Preserves all source IDs from department_directory, grievance_category_master,
 -- and mock_grievance_history without modification.
 -- ==============================================================================

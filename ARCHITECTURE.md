@@ -6,8 +6,8 @@
 | --- | --- | --- |
 | **Workflow Orchestration** | Unified LangGraph (`backend/app/graph/`) | Single `StateGraph(GrievanceState)` with `SqlAlchemyCheckpointSaver`, native `interrupt()` / `Command(resume=...)` HITL, conditional enrichment routing, and shared `persist_and_finalize_node` |
 | **Deterministic Safety** | Python (`backend/app/policy/`) | Confidence thresholds (`HIGH`/`MEDIUM`/`LOW`/`INVALID`), DB `category_master` flag lookup, blocking rules, and tool authorization |
-| **Persistence & Access** | SQLAlchemy 2.0 + Alembic + Neon (`backend/app/db/`, `backend/alembic/`, `db/migrations/`) | 13 relational/vector tables, Neon `-pooler` + direct DDL split, GUC RLS policies, HNSW + GIN RRF indexes, SQLite test fallback |
-| **Resilience & AI** | `services/circuit_breaker.py`, `intake_llm.py`, `rag.py`, `duplicates.py` | Per-provider circuit breakers + `tenacity` retries + timeouts (`gemini` ↔ `openai` → local), Neon SQL Hybrid RRF, non-destructive duplicate clustering + `CLUSTER_SURGE` |
+| **Persistence & Access** | SQLAlchemy 2.0 + Alembic + PostgreSQL/SQLite (`backend/app/db/`, `backend/alembic/`, `db/migrations/`) | 13 relational/vector tables, Alembic DDL migrations, session-GUC RLS policies, HNSW + GIN RRF indexes, local SQLite default |
+| **Resilience & AI** | `services/circuit_breaker.py`, `intake_llm.py`, `rag.py`, `duplicates.py` | Per-provider circuit breakers + `tenacity` retries + timeouts (`gemini` ↔ `openai` → local), PostgreSQL SQL Hybrid RRF, non-destructive duplicate clustering + `CLUSTER_SURGE` |
 | **Observability & Evals** | Langfuse v5 OTel + `evals/run_evals.py` | Generation metadata, latency spans, prompt registry (`hackfusion-intake-v1`), zero raw CoT/PII exposure, sanitized local fallback |
 
 ## Unified LangGraph Workflow
@@ -35,7 +35,7 @@ flowchart TD
 2. `category_master` — 30 categories (`sensitive`, `identity_hiding`, `auto_resolution_allowed`, `sla_days`, `responsible_department_id`)
 3. `grievance_history` — 800 synthetic historical grievances joined cleanly to categories and departments
 4. `grievances` — live citizen submissions with `policy_decision`, `confidence_level`, `sentiment`, `affected_scope`, `status`, `work_order_created`, `trace_id`
-5. `grievance_embeddings` — 384-dim embeddings + hierarchical `search_text` + `redacted_summary` for Neon SQL RRF RAG and duplicate scoring
+5. `grievance_embeddings` — 384-dim embeddings + hierarchical `search_text` + `redacted_summary` for PostgreSQL SQL RRF RAG and duplicate scoring
 6. `grievance_duplicates` — non-destructive links preserving `new_grievance_id` and `related_grievance_id`
 7. `sla_predictions` — due date and `ON_TRACK` / `AT_RISK` / `OVERDUE` (`is_recommendation=true`)
 8. `review_queue` — officer human-review tasks with priority, sensitivity badges, and decision history

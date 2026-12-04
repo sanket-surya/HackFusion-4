@@ -19,7 +19,7 @@ An agentic civic grievance triage and officer decision-support prototype built w
 backend/app/
   api/routes/       # FastAPI routes (health, catalog, intake, grievances, review_queue,
                     #   work_orders, audit, traces, operations)
-  db/               # SQLAlchemy 2.0 ORM models (13 tables), Neon/SQLite engine & LangGraph checkpointer
+  db/               # SQLAlchemy 2.0 ORM models (13 tables), SQLite/PostgreSQL engine & LangGraph checkpointer
   evals/            # Offline/CI evaluation suite with optional Langfuse score logging
   graph/            # Unified LangGraph StateGraph (native interrupt/Command) & shared finalizer
   observability/    # Langfuse v5 OTel wrapper + sanitized local JSON trace fallback
@@ -27,10 +27,10 @@ backend/app/
   schemas/          # Pydantic v2 request/response contracts
   security/         # Shared JWT/JWKS + demo RBAC helpers (can_view_sensitive, require_officer)
   services/         # audit, cache (HybridTTLCache), circuit_breaker, embeddings, intake_llm,
-                    #   RAG (Neon SQL RRF), duplicates + cluster surge, SLA, redaction, work_orders
-backend/alembic/    # Alembic DDL migrations targeting Neon direct URL / SQLite
+                    #   RAG (PostgreSQL SQL RRF), duplicates + cluster surge, SLA, redaction, work_orders
+backend/alembic/    # Alembic DDL migrations targeting PostgreSQL or SQLite
 backend/tests/      # pytest suite (datasets, policy, LangGraph, RAG/SLA, API, security, improvements)
-db/migrations/      # Neon PostgreSQL + pgvector DDL, HNSW/GIN indexes, and GUC RLS policies
+db/migrations/      # PostgreSQL + pgvector DDL, HNSW/GIN indexes, and session-GUC RLS policies
 scripts/            # Idempotent CSV seeder (seed_datasets.py) + Scenarios A/B/C demo runner
 ```
 
@@ -63,11 +63,17 @@ Health: `http://127.0.0.1:8000/api/health`
 # Lint
 .\.venv\Scripts\python.exe -m ruff check --config backend\pyproject.toml backend scripts
 
-# Tests (18 tests)
+# Tests (21 tests)
 .\.venv\Scripts\python.exe -m pytest backend\tests -v
+
+# Evaluation harness (4 benchmark cases)
+.\.venv\Scripts\python.exe -m backend.app.evals.run_evals
 
 # End-to-end agentic demo scenarios A / B / C
 .\.venv\Scripts\python.exe scripts\run_demos.py
+
+# Alembic migrations (SQLite default or configured DATABASE_URL)
+.\.venv\Scripts\python.exe -m alembic -c backend\alembic.ini upgrade head
 ```
 
 > **Note:** `mypy` is not run in this environment (Windows Application Control policy blocks the compiled mypy extension). All type issues are caught by ruff's pyflakes checks and pytest.
@@ -107,7 +113,7 @@ Health: `http://127.0.0.1:8000/api/health`
 
 Copy `.env.example` to `.env` for optional cloud integrations:
 
-- **Database (Neon Serverless Postgres)**: Defaults to SQLite (`backend/local_data/grievance_demo.db`) when `DATABASE_URL` is omitted; supports Neon PostgreSQL + `pgvector` (`-pooler` `DATABASE_URL` with `prepare_threshold=0` and `DATABASE_DIRECT_URL` for `alembic -c backend\alembic.ini upgrade head`).
+- **Database (SQLite default / Optional PostgreSQL + pgvector)**: Defaults to local SQLite (`backend/local_data/grievance_demo.db`) when `DATABASE_URL` is omitted; supports standard PostgreSQL + `pgvector` by setting `DATABASE_URL` and running `.\.venv\Scripts\python.exe -m alembic -c backend\alembic.ini upgrade head`.
 - **LLM Intake**: `LLM_PROVIDER=auto` selects Gemini (`GOOGLE_API_KEY`) ↔ OpenAI (`OPENAI_API_KEY`) failover wrapped in per-provider circuit breakers + timeouts, otherwise falls back transparently to `mock_local_structured`.
 - **Observability**: Sends traces to Langfuse when `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` are set, otherwise writes sanitized trace JSONs locally under `backend/local_data/traces/`.
 - **Cache**: Set `REDIS_URL` (e.g. `redis://localhost:6379/0`) to enable Redis-backed cache; omit to use in-memory TTL fallback.

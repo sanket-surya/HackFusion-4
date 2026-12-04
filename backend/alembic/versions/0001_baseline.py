@@ -1,6 +1,6 @@
-"""Neon baseline migration using SQLAlchemy ORM metadata.
+"""Baseline database migration using SQLAlchemy ORM metadata.
 
-Revision ID: 0001_neon_baseline
+Revision ID: 0001_baseline
 Revises:
 Create Date: 2026-12-03
 """
@@ -14,7 +14,7 @@ from sqlalchemy import text
 
 from backend.app.db.models import Base
 
-revision: str = "0001_neon_baseline"
+revision: str = "0001_baseline"
 down_revision: str | Sequence[str] | None = None
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None

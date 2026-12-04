@@ -12,7 +12,7 @@ def test_frontend_never_references_secret_keys() -> None:
     if not frontend_src.exists():
         return
     forbidden_tokens = [
-        "SUPABASE_SERVICE_ROLE_KEY",
+        "JWT_SECRET",
         "OPENAI_API_KEY",
         "GOOGLE_API_KEY",
         "LANGFUSE_SECRET_KEY",

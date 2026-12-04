@@ -1,4 +1,4 @@
-"""SQLAlchemy-backed LangGraph checkpoint saver persisting across restarts (Neon & SQLite)."""
+"""SQLAlchemy-backed LangGraph checkpoint saver persisting across restarts (PostgreSQL & SQLite)."""
 
 from __future__ import annotations
 

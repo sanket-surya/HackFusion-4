@@ -1,4 +1,4 @@
-"""Alembic environment targeting Neon direct Postgres URL or local SQLite fallback."""
+"""Alembic environment targeting PostgreSQL or local SQLite fallback."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ target_metadata = Base.metadata
 
 def _get_url() -> str:
     settings = get_settings()
-    return settings.resolved_direct_database_url
+    return settings.resolved_database_url
 
 
 def run_migrations_offline() -> None:
@@ -35,19 +35,15 @@ def run_migrations_offline() -> None:
 
 
 def run_migrations_online() -> None:
-    """Run migrations against Neon direct connection or SQLite."""
+    """Run migrations against PostgreSQL or local SQLite."""
     url = _get_url()
     section = config.get_section(config.config_ini_section, {}) or {}
     section["sqlalchemy.url"] = url
-    connect_args: dict[str, object] = {}
-    if url.startswith("postgresql") and "sslmode=" not in url:
-        connect_args["sslmode"] = "require"
 
     connectable = engine_from_config(
         section,
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
-        connect_args=connect_args,
     )
     with connectable.connect() as connection:
         if connection.dialect.name == "postgresql":

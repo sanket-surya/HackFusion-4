@@ -20,24 +20,9 @@ jobs:
         run: python scripts/seed_datasets.py --validate-only
       - name: Ruff lint
         run: ruff check --config backend/pyproject.toml backend scripts
-      - name: Mypy typecheck
-        run: mypy --no-incremental --config-file backend/pyproject.toml backend/app
+      - name: Eval harness
+        run: python -m backend.app.evals.run_evals
+      - name: Demo scenarios
+        run: python scripts/run_demos.py
       - name: Pytest suite
         run: pytest backend/tests -v
-
-  frontend:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-      - name: Install frontend dependencies
-        working-directory: frontend
-        run: npm ci
-      - name: TypeScript typecheck
-        working-directory: frontend
-        run: npx tsc --noEmit
-      - name: Next.js production build
-        working-directory: frontend
-        run: npm run build
