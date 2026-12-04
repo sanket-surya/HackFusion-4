@@ -1,0 +1,185 @@
+"""Tests for the dedicated trained sensitive-case ML classifier and policy guardrail."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy.orm import Session
+
+from backend.app.config import Settings, get_settings
+from backend.app.db.session import get_session_factory, init_db
+from backend.app.main import create_app
+from backend.app.ml.sensitive_classifier import (
+    DEFAULT_METRICS_PATH,
+    clear_sensitive_classifier_cache,
+    get_classifier_status,
+    predict_sensitivity,
+)
+from backend.app.policy.rules import evaluate_policy_gate
+from scripts.seed_datasets import seed_database
+
+
+def _seeded_session(tmp_path: Path) -> tuple[Session, Settings]:
+    db_path = tmp_path / "ml_policy.db"
+    settings = Settings(
+        database_url=f"sqlite:///{db_path.as_posix()}",
+        local_data_dir=str(tmp_path),
+        llm_provider="mock",
+    )
+    init_db(settings)
+    factory = get_session_factory(settings)
+    session = factory()
+    seed_database(session, settings=settings)
+    return session, settings
+
+
+def test_trained_artifact_exists_and_meets_cv_benchmarks() -> None:
+    clear_sensitive_classifier_cache()
+    status = get_classifier_status()
+    assert status["status"] == "ok"
+    assert status["model_loaded"] is True
+    assert float(status["pr_auc"]) >= 0.85  # type: ignore[arg-type]
+    assert float(status["recall"]) >= 0.80  # type: ignore[arg-type]
+    assert DEFAULT_METRICS_PATH.exists()
+
+
+@pytest.mark.parametrize(
+    "routine_text",
+    [
+        "Deep pothole on main road near Pathrad causing two-wheeler swerving.",
+        "Overflowing open drain near Pathrad lane creating foul smell.",
+        "पाथ्रड भागात मुख्य रस्त्यावरील गटार तुंबले आहे.",
+        "The bus shelter near Bhokar Town has a damaged roof and no seating.",
+    ],
+)
+def test_routine_complaints_stay_below_sensitive_threshold(routine_text: str) -> None:
+    pred = predict_sensitivity(routine_text)
+    assert pred.model_loaded is True
+    assert pred.is_sensitive is False
+    assert pred.probability < pred.threshold
+
+
+@pytest.mark.parametrize(
+    "sensitive_text",
+    [
+        "A woman is being followed and harassed near the market every evening.",
+        "Live high voltage electric wire hanging down dangerously above children.",
+        "My neighbor threatened to assault our family tonight.",
+        "A minor child needs urgent protection from abuse.",
+        "महिला सुरक्षा आणि छेडछाड बाबत गोपनीय तक्रार आहे.",
+        "Refused confidential medical treatment access at clinic.",
+    ],
+)
+def test_paraphrased_and_marathi_sensitive_complaints_detected(sensitive_text: str) -> None:
+    pred = predict_sensitivity(sensitive_text)
+    assert pred.model_loaded is True
+    assert pred.is_sensitive is True
+    assert pred.probability >= pred.threshold
+
+
+def test_policy_gate_ml_guardrail_overrides_misclassified_routine_category(
+    tmp_path: Path,
+) -> None:
+    session, settings = _seeded_session(tmp_path)
+    try:
+        # Routine pothole assigned to C001 remains ROUTINE_ELIGIBLE
+        routine = evaluate_policy_gate(
+            session,
+            category_id="C001",
+            raw_confidence=0.95,
+            citizen_confirmed=True,
+            disputed=False,
+            description="Deep pothole near Pathrad causing traffic delay.",
+            location="Pathrad, Himayatnagar",
+            missing_information=[],
+            complaint_text="Deep pothole near Pathrad causing traffic delay.",
+            settings=settings,
+        )
+        assert routine.policy_decision == "ROUTINE_ELIGIBLE"
+        assert routine.ml_sensitive_flagged is False
+        assert routine.human_review_required is False
+
+        # Sensitive harassment case forced into routine C001 must still be blocked by ML guardrail
+        guarded = evaluate_policy_gate(
+            session,
+            category_id="C001",
+            raw_confidence=0.96,
+            citizen_confirmed=True,
+            disputed=False,
+            description="A woman is being followed and harassed near the market every evening.",
+            location="Pathrad, Himayatnagar",
+            missing_information=[],
+            complaint_text="A woman is being followed and harassed near the market every evening.",
+            settings=settings,
+        )
+        assert guarded.policy_decision == "HUMAN_REVIEW_REQUIRED"
+        assert guarded.human_review_required is True
+        assert guarded.sensitive is True
+        assert guarded.auto_resolution_allowed is False
+        assert guarded.ml_sensitive_flagged is True
+        assert "ML_SENSITIVE_CLASSIFIER_FLAG" in guarded.blocking_flags
+    finally:
+        session.close()
+
+
+def test_end_to_end_intake_ml_guardrail_and_health_endpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "ml_e2e.db"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_path.as_posix()}")
+    monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("LLM_PROVIDER", "mock")
+    monkeypatch.setenv("LANGFUSE_ENABLED", "false")
+    get_settings.cache_clear()
+    clear_sensitive_classifier_cache()
+
+    try:
+        with TestClient(create_app()) as client:
+            health = client.get("/api/health")
+            assert health.status_code == 200
+            sc = health.json()["checks"]["sensitive_classifier"]
+            assert sc["status"] == "ok"
+            assert sc["model_loaded"] is True
+
+            # Force routine C001 override on harassment -> ML guardrail must block auto WO
+            draft = client.post(
+                "/api/intake/draft",
+                json={
+                    "complaint_text": (
+                        "A woman is being followed and harassed near the market every evening."
+                    ),
+                    "location_hint": "Pathrad, Himayatnagar",
+                    "citizen_id": "cit-ml-guard",
+                },
+            )
+            assert draft.status_code == 200
+            thread_id = draft.json()["thread_id"]
+
+            submitted = client.post(
+                "/api/grievances",
+                json={
+                    "thread_id": thread_id,
+                    "category_id": "C001",
+                    "citizen_confirmed": True,
+                },
+            )
+            assert submitted.status_code == 200
+            body = submitted.json()
+            assert body["status"] == "HUMAN_REVIEW_REQUIRED"
+            assert body["policy_decision"] == "HUMAN_REVIEW_REQUIRED"
+            assert body["work_order_created"] is False
+            assert body["sensitive"] is True
+            assert body["human_review_required"] is True
+
+            # Public view must stay redacted
+            public_view = client.get(
+                f"/api/grievances/{body['grievance_id']}",
+                headers={"X-Demo-Role": "citizen"},
+            )
+            assert public_view.status_code == 200
+            assert public_view.json()["redacted_for_viewer"] is True
+    finally:
+        get_settings.cache_clear()
+        clear_sensitive_classifier_cache()

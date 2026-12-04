@@ -1,0 +1,258 @@
+"""Enrichment nodes: RAG retrieval, duplicate/surge detection, SLA prediction & routing."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+
+from langchain_core.runnables import RunnableConfig
+from sqlalchemy.orm import Session
+
+from backend.app.config import Settings
+from backend.app.graph.nodes.intake import resolve_node_runtime
+from backend.app.graph.state import GrievanceState
+from backend.app.observability.langfuse_client import SpanTimer, TraceSession
+from backend.app.services.audit import append_audit_event as _record_audit
+from backend.app.services.duplicates import detect_cluster_surge, detect_duplicate_candidates
+from backend.app.services.rag import retrieve_supporting_cases
+from backend.app.services.sla import compute_category_sla, count_overdue_related_history
+
+
+def retrieval_node(
+    state: GrievanceState,
+    config: RunnableConfig,
+    *,
+    session: Session | None = None,
+    settings: Settings | None = None,
+) -> GrievanceState:
+    """Node 5: Hybrid Case Memory / RAG retrieval (supporting evidence only)."""
+    timer = SpanTimer()
+    db_session, cfg = resolve_node_runtime(config, session=session, settings=settings)
+    is_protected = bool(state.get("sensitive") or state.get("identity_hiding"))
+    query_text = (
+        f"{state.get('subcategory') or ''} {state.get('taluka') or ''}".strip()
+        if is_protected
+        else (state.get("description") or state["original_text"])
+    )
+    cases = retrieve_supporting_cases(
+        db_session,
+        query_text=query_text or state["original_text"],
+        category_id=state.get("category_id"),
+        taluka=None if is_protected else state.get("taluka"),
+        locality=None if is_protected else state.get("locality"),
+        top_k=5,
+        exclude_grievance_id=state["grievance_id"],
+        settings=cfg,
+    )
+    retrieved_ids = [str(c["grievance_id"]) for c in cases]
+
+    trace = TraceSession.load_or_create(
+        grievance_id=state["grievance_id"],
+        trace_id=state.get("trace_id"),
+        settings=cfg,
+    )
+    trace.record_span(
+        "retrieval",
+        latency_ms=timer.elapsed_ms(),
+        attributes={
+            "retrieved_ids": retrieved_ids,
+            "result_count": len(cases),
+            "top_similarity": cases[0]["similarity"] if cases else 0.0,
+            "note": "Supporting evidence only. Not a final decision.",
+        },
+    )
+    return {**state, "retrieved_cases": cases}
+
+
+def duplicate_detection_node(
+    state: GrievanceState,
+    config: RunnableConfig,
+    *,
+    session: Session | None = None,
+    settings: Settings | None = None,
+) -> GrievanceState:
+    """Node 6: Non-destructive duplicate scoring + chronic cluster-surge escalation."""
+    timer = SpanTimer()
+    db_session, cfg = resolve_node_runtime(config, session=session, settings=settings)
+    is_protected = bool(state.get("sensitive") or state.get("identity_hiding"))
+    sub_dt = datetime.fromisoformat(
+        state.get("submission_date") or datetime.now(UTC).isoformat()
+    )
+
+    if is_protected:
+        matches: list[dict[str, object]] = []
+        max_score = 0.0
+        surge = False
+        surge_count = 0
+    else:
+        matches, max_score = detect_duplicate_candidates(
+            db_session,
+            new_grievance_id=state["grievance_id"],
+            complaint_text=state.get("description") or state["original_text"],
+            category_id=state.get("category_id"),
+            taluka=state.get("taluka"),
+            locality=state.get("locality"),
+            submission_date=sub_dt,
+            top_k=5,
+            settings=cfg,
+        )
+        surge, surge_count = detect_cluster_surge(
+            db_session,
+            matches=matches,
+            category_id=state.get("category_id"),
+            locality=state.get("locality"),
+            submission_date=sub_dt,
+        )
+
+    policy_decision = state.get("policy_decision", "ROUTINE_ELIGIBLE")
+    policy_reason = state.get("policy_reason", "")
+    human_review_required = bool(state.get("human_review_required", False))
+    officer_recommended = bool(state.get("officer_review_recommended", False))
+    priority = state.get("priority", "MEDIUM")
+    audit_ids = list(state.get("audit_event_ids", []))
+
+    if max_score >= 0.85 and policy_decision in {"ROUTINE_ELIGIBLE", "OFFICER_REVIEW_RECOMMENDED"}:
+        policy_decision = "DUPLICATE_ALERT_HUMAN_REVIEW"
+        policy_reason = (
+            f"{policy_reason} Probable duplicate detected (score={max_score:.2f} >= 0.85); "
+            "routed to officer review while preserving both grievance IDs."
+        ).strip()
+        human_review_required = True
+        officer_recommended = True
+    elif max_score >= 0.65:
+        officer_recommended = True
+        policy_reason = (
+            f"{policy_reason} Possible related case warning (score={max_score:.2f} in 0.65..0.84); "
+            "officer review recommended while preserving both grievance IDs."
+        ).strip()
+
+    if surge:
+        rank = {"LOW": 0, "MEDIUM": 1, "HIGH": 2, "CRITICAL": 3}
+        if rank.get(priority, 1) < 2:
+            priority = "HIGH"
+        aud_id = _record_audit(
+            db_session,
+            grievance_id=state["grievance_id"],
+            actor_type="AI_SYSTEM_DEMO",
+            actor_name="cluster-surge-detector",
+            action="CLUSTER_SURGE_ALERT",
+            output_summary=(
+                f"Detected {surge_count} recent grievances in same locality/category (30d window); "
+                f"escalated priority to {priority}."
+            ),
+            confidence=state.get("confidence"),
+            policy_result=policy_decision,
+            tool_name="detect_cluster_surge",
+            tool_result=f"SURGE:{surge_count}",
+        )
+        audit_ids.append(aud_id)
+
+    trace = TraceSession.load_or_create(
+        grievance_id=state["grievance_id"],
+        trace_id=state.get("trace_id"),
+        settings=cfg,
+    )
+    trace.record_span(
+        "duplicate_detection",
+        latency_ms=timer.elapsed_ms(),
+        attributes={
+            "duplicate_score": max_score,
+            "possible_duplicate_ids": [str(m["related_grievance_id"]) for m in matches],
+            "alert_levels": [str(m["alert_level"]) for m in matches],
+            "cluster_surge": surge,
+            "silent_merge_prevented": True,
+        },
+    )
+    return {
+        **state,
+        "possible_duplicates": matches,
+        "duplicate_score": max_score,
+        "policy_decision": policy_decision,
+        "policy_reason": policy_reason,
+        "human_review_required": human_review_required,
+        "officer_review_recommended": officer_recommended,
+        "priority": priority,
+        "audit_event_ids": audit_ids,
+    }
+
+
+def sla_prediction_node(
+    state: GrievanceState,
+    config: RunnableConfig,
+    *,
+    session: Session | None = None,
+    settings: Settings | None = None,
+) -> GrievanceState:
+    """Node 7: Compute SLA due date and risk from category_master.sla_days."""
+    timer = SpanTimer()
+    db_session, cfg = resolve_node_runtime(config, session=session, settings=settings)
+    sub_dt = datetime.fromisoformat(
+        state.get("submission_date") or datetime.now(UTC).isoformat()
+    )
+    sla_info = compute_category_sla(
+        db_session,
+        category_id=state.get("category_id"),
+        submission_date=sub_dt,
+        fallback_sla_days=int(state.get("sla_days") or 5),
+    )
+    sla_days = sla_info["sla_days"]
+    due_dt = sla_info["due_date"]
+    remaining_days = sla_info["remaining_days"]
+    sla_risk = sla_info["sla_risk"]
+    overdue_history = count_overdue_related_history(
+        db_session, category_id=state.get("category_id"), locality=state.get("locality")
+    )
+
+    audit_ids = list(state.get("audit_event_ids", []))
+    if sla_risk in {"AT_RISK", "OVERDUE"} or overdue_history > 0:
+        aud_id = _record_audit(
+            db_session,
+            grievance_id=state["grievance_id"],
+            actor_type="AI_SYSTEM_DEMO",
+            actor_name="sla-prediction-engine",
+            action="CREATE_SLA_ALERT",
+            output_summary=(
+                f"Demo SLA prediction={sla_risk} (sla_days={sla_days}, "
+                f"remaining_days={remaining_days}, related_overdue_history={overdue_history}). "
+                "Recommendation only."
+            ),
+            confidence=state.get("confidence"),
+            policy_result=state.get("policy_decision"),
+            tool_name="create_sla_alert",
+            tool_result=f"ALERT:{sla_risk}",
+        )
+        audit_ids.append(aud_id)
+
+    trace = TraceSession.load_or_create(
+        grievance_id=state["grievance_id"],
+        trace_id=state.get("trace_id"),
+        settings=cfg,
+    )
+    trace.record_span(
+        "sla_prediction",
+        latency_ms=timer.elapsed_ms(),
+        attributes={
+            "sla_days": sla_days,
+            "due_date": due_dt.isoformat(),
+            "remaining_days": remaining_days,
+            "sla_risk": sla_risk,
+            "related_overdue_history": overdue_history,
+            "is_recommendation": True,
+        },
+    )
+    return {
+        **state,
+        "sla_days": sla_days,
+        "due_date": due_dt.isoformat(),
+        "sla_risk": sla_risk,
+        "audit_event_ids": audit_ids,
+    }
+
+
+def route_after_enrichment(state: GrievanceState) -> str:
+    """Conditional edge routing cleared routine cases vs mandatory human review."""
+    if (
+        state.get("policy_decision") in {"ROUTINE_ELIGIBLE", "OFFICER_REVIEW_RECOMMENDED"}
+        and float(state.get("duplicate_score", 0.0)) < 0.85
+    ):
+        return "routing_node"
+    return "human_review_node"

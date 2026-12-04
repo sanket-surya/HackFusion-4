@@ -52,6 +52,13 @@ class Settings(BaseSettings):
 
     demo_auth_enabled: bool = True
 
+    intake_rate_limit_enabled: bool = True
+    intake_rate_limit_per_minute: int = Field(default=60, ge=1, le=10000)
+
+    sensitive_classifier_enabled: bool = True
+    sensitive_classifier_threshold: float | None = Field(default=None, ge=0.05, le=0.95)
+    sensitive_classifier_path: str = "backend/app/ml/artifacts/sensitive_classifier.joblib"
+
     embedding_dim: int = Field(default=384, ge=64, le=1536)
 
     @property

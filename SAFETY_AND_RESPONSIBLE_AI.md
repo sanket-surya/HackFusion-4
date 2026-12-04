@@ -1,6 +1,6 @@
 # Safety, Privacy, and Responsible AI Design
 
-Every safety guarantee in HackFusion 4.0 is implemented in deterministic Python backend code (`backend/app/policy/`, `backend/app/services/redaction.py`, `backend/app/graph/nodes.py`, `backend/app/api/routes/`) rather than relying solely on LLM prompts.
+Every safety guarantee in HackFusion 4.0 is implemented in deterministic Python backend code (`backend/app/policy/`, `backend/app/ml/sensitive_classifier.py`, `backend/app/services/redaction.py`, `backend/app/graph/nodes/`, `backend/app/api/routes/`) rather than relying solely on LLM prompts.
 
 ## Enforced Deterministic Invariants
 
@@ -9,6 +9,7 @@ Every safety guarantee in HackFusion 4.0 is implemented in deterministic Python 
    - Categories with `sensitive=true` or `identity_hiding=true` (such as `C010`, `C017`, `C018`, `C026`, `C030`) always receive `policy_decision = "HUMAN_REVIEW_REQUIRED"`.
    - `work_order_created` is strictly `false`; `human_review_node` logs `tool_result = "BLOCKED_BY_POLICY_HUMAN_REVIEW_REQUIRED"`.
    - Sensitive grievances are never auto-closed (`auto_resolution_allowed=false`; verified `0` rows in `mock_grievance_history` violate this).
+   - Dedicated ML guardrail (`backend/app/ml/sensitive_classifier.py`, `ML_SENSITIVE_CLASSIFIER_FLAG`): if complaint text is flagged by the trained `ComplementNB` classifier (`p >= 0.45`), `evaluate_policy_gate` overrides even a routine `category_id` (`C001`) to `HUMAN_REVIEW_REQUIRED` (`work_order_created=false`) and enables public redaction.
 3. **Confidence Contract Enforcement**:
    - `evaluate_confidence` rejects `bool`, `None`, `NaN`, `Inf`, non-numeric strings, `< 0.0`, and `> 1.0` as `INVALID`.
    - `HIGH` (`0.85–1.00`), `MEDIUM` (`0.70–0.84` -> officer review recommended), `LOW` (`0.00–0.69` -> human review required), `INVALID` -> human review required.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any
 from uuid import uuid4
 
@@ -14,6 +15,7 @@ from sqlalchemy.orm import Session
 from backend.app.config import Settings, get_settings
 from backend.app.db.checkpointer import SqlAlchemyCheckpointSaver
 from backend.app.db.models import CategoryMaster, DepartmentDirectory, Grievance
+from backend.app.db.session import get_engine
 from backend.app.graph.nodes import (
     action_node,
     citizen_confirmation_node,
@@ -36,33 +38,36 @@ from backend.app.schemas.intake import IntakeDraftRequest, IntakeDraftResponse
 
 
 def build_grievance_graph(
-    session: Session,
+    session: Session | None = None,
     settings: Settings | None = None,
     *,
     checkpointer: SqlAlchemyCheckpointSaver | None = None,
 ) -> Any:
     """Compile the single unified LangGraph workflow with native interrupt() pause/resume."""
-    saver = checkpointer or SqlAlchemyCheckpointSaver(session)
+    saver = checkpointer or SqlAlchemyCheckpointSaver(
+        session if session is not None else get_engine(settings)
+    )
     builder = StateGraph(GrievanceState)
-    builder.add_node("intake_node", lambda s: intake_node(s, session, settings))
-    builder.add_node(
-        "structured_validation_node", lambda s: structured_validation_node(s, session, settings)
-    )
-    builder.add_node(
-        "citizen_confirmation", lambda s: citizen_confirmation_node(s, session, settings)
-    )
-    builder.add_node("policy_gate_node", lambda s: policy_gate_node(s, session, settings))
-    builder.add_node("retrieval_node", lambda s: retrieval_node(s, session, settings))
-    builder.add_node(
-        "duplicate_detection_node", lambda s: duplicate_detection_node(s, session, settings)
-    )
-    builder.add_node("sla_prediction_node", lambda s: sla_prediction_node(s, session, settings))
-    builder.add_node("human_review_node", lambda s: human_review_node(s, session, settings))
-    builder.add_node("routing_node", lambda s: routing_node(s, session, settings))
-    builder.add_node("action_node", lambda s: action_node(s, session, settings))
-    builder.add_node(
-        "persist_and_finalize_node", lambda s: persist_and_finalize_node(s, session, settings)
-    )
+    node_specs = [
+        ("intake_node", intake_node),
+        ("structured_validation_node", structured_validation_node),
+        ("citizen_confirmation", citizen_confirmation_node),
+        ("policy_gate_node", policy_gate_node),
+        ("retrieval_node", retrieval_node),
+        ("duplicate_detection_node", duplicate_detection_node),
+        ("sla_prediction_node", sla_prediction_node),
+        ("human_review_node", human_review_node),
+        ("routing_node", routing_node),
+        ("action_node", action_node),
+        ("persist_and_finalize_node", persist_and_finalize_node),
+    ]
+    for node_name, node_fn in node_specs:
+        bound = (
+            node_fn
+            if session is None and settings is None
+            else partial(node_fn, session=session, settings=settings)
+        )
+        builder.add_node(node_name, bound)
 
     builder.add_edge(START, "intake_node")
     builder.add_edge("intake_node", "structured_validation_node")
@@ -170,7 +175,11 @@ def run_intake_draft_workflow(
 
     graph = build_grievance_graph(session, cfg)
     config: dict[str, Any] = {
-        "configurable": {"thread_id": thread_id},
+        "configurable": {
+            "thread_id": thread_id,
+            "db_session": session,
+            "settings": cfg,
+        },
         "run_name": "grievance_intake_draft",
     }
     if callbacks:
@@ -281,7 +290,11 @@ def resume_or_submit_grievance(
 
     graph = build_grievance_graph(session, cfg, checkpointer=saver)
     config: dict[str, Any] = {
-        "configurable": {"thread_id": thread_id},
+        "configurable": {
+            "thread_id": thread_id,
+            "db_session": session,
+            "settings": cfg,
+        },
         "run_name": "grievance_policy_submission",
     }
     snap = graph.get_state(config)

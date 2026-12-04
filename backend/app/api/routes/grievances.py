@@ -10,7 +10,6 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend.app.api.routes.audit import audit_events_to_out
-from backend.app.api.routes.intake import _build_grievance_out, _build_grievance_out_batch
 from backend.app.config import get_settings
 from backend.app.db.models import (
     AuditLog,
@@ -37,6 +36,10 @@ from backend.app.security.auth import (
 )
 from backend.app.services.audit import append_audit_event
 from backend.app.services.cache import get_cache
+from backend.app.services.grievance_presenter import (
+    build_grievance_out,
+    build_grievance_out_batch,
+)
 from backend.app.services.rag import retrieve_supporting_cases
 from backend.app.services.sla import compute_category_sla
 
@@ -89,7 +92,7 @@ def list_grievances(
     viewer_role = (
         "officer" if can_view_sensitive(actor, citizen_id=None) else actor.role
     )
-    return _build_grievance_out_batch(db, rows, viewer_role=viewer_role)
+    return build_grievance_out_batch(db, rows, viewer_role=viewer_role)
 
 
 @router.get("/{grievance_id}", response_model=GrievanceOut)
@@ -123,7 +126,7 @@ def get_grievance_detail(
             exclude_grievance_id=row.grievance_id,
             settings=get_settings(),
         )
-    return _build_grievance_out(
+    return build_grievance_out(
         db,
         row,
         viewer_role=viewer_role,
@@ -173,7 +176,7 @@ def assign_grievance_department(
     db.commit()
     get_cache().invalidate_prefix("hotspots:")
     db.refresh(row)
-    return _build_grievance_out(db, row, viewer_role=actor.role)
+    return build_grievance_out(db, row, viewer_role=actor.role)
 
 
 @router.patch("/{grievance_id}/status", response_model=GrievanceOut)
@@ -256,7 +259,7 @@ def update_grievance_status(
         db.commit()
         get_cache().invalidate_prefix("hotspots:")
         db.refresh(row)
-        return _build_grievance_out(db, row, viewer_role=role)
+        return build_grievance_out(db, row, viewer_role=role)
 
     # All non-dispute lifecycle transitions require an authorised officer
     require_officer(actor)
@@ -286,7 +289,7 @@ def update_grievance_status(
     db.commit()
     get_cache().invalidate_prefix("hotspots:")
     db.refresh(row)
-    return _build_grievance_out(db, row, viewer_role=role)
+    return build_grievance_out(db, row, viewer_role=role)
 
 
 @router.get("/{grievance_id}/duplicates", response_model=list[DuplicateMatchOut])

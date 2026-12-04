@@ -4,11 +4,27 @@
 
 | Layer | Technology | Responsibility |
 | --- | --- | --- |
-| **Workflow Orchestration** | Unified LangGraph (`backend/app/graph/`) | Single `StateGraph(GrievanceState)` with `SqlAlchemyCheckpointSaver`, native `interrupt()` / `Command(resume=...)` HITL, conditional enrichment routing, and shared `persist_and_finalize_node` |
-| **Deterministic Safety** | Python (`backend/app/policy/`) | Confidence thresholds (`HIGH`/`MEDIUM`/`LOW`/`INVALID`), DB `category_master` flag lookup, blocking rules, and tool authorization |
+| **API & Presenter Layer** | FastAPI (`backend/app/main.py`, `api/routes/`, `services/grievance_presenter.py`) | Thin HTTP routes (`intake.py` and `grievances.py` decoupled via `grievance_presenter.py`), RBAC/public sensitive redaction, N+1 batch loading, and per-IP sliding-window rate limiting on `/api/intake/draft` and `/api/intake/voice` (`HTTP 429` + `Retry-After`) |
+| **Workflow Orchestration** | Modular LangGraph (`backend/app/graph/workflow.py`, `backend/app/graph/nodes/`) | Single `StateGraph(GrievanceState)` with `SqlAlchemyCheckpointSaver`, `RunnableConfig`-resolved `db_session`/`settings`, native `interrupt()` / `Command(resume=...)` HITL, and split node modules (`intake.py`, `policy.py`, `enrichment.py`, `execution.py`) |
+| **Deterministic Safety & ML Guardrail** | Python + scikit-learn (`backend/app/policy/`, `backend/app/ml/`) | Confidence thresholds (`HIGH`/`MEDIUM`/`LOW`/`INVALID`), DB `category_master` flag lookup, dedicated `ComplementNB` sensitive-case classifier (`PR-AUC 0.8949`, `Recall 0.8319`), blocking rules, and tool authorization |
 | **Persistence & Access** | SQLAlchemy 2.0 + Alembic + PostgreSQL/SQLite (`backend/app/db/`, `backend/alembic/`, `db/migrations/`) | 13 relational/vector tables, Alembic DDL migrations, session-GUC RLS policies, HNSW + GIN RRF indexes, local SQLite default |
-| **Resilience & AI** | `services/circuit_breaker.py`, `intake_llm.py`, `rag.py`, `duplicates.py` | Per-provider circuit breakers + `tenacity` retries + timeouts (`gemini` ↔ `openai` → local), PostgreSQL SQL Hybrid RRF, non-destructive duplicate clustering + `CLUSTER_SURGE` |
+| **Resilience, Background SLA & AI** | `services/circuit_breaker.py`, `intake_llm.py`, `rag.py`, `duplicates.py`, `sla_monitor.py` | Per-provider circuit breakers + `tenacity` retries + timeouts (`gemini` ↔ `openai` → local), PostgreSQL SQL Hybrid RRF, non-destructive duplicate clustering + `detect_cluster_surge`, and APScheduler (`apscheduler>=3.10.4`) 15-minute `sla_monitor` risk escalation |
 | **Observability & Evals** | Langfuse v5 OTel + `evals/run_evals.py` | Generation metadata, latency spans, prompt registry (`hackfusion-intake-v1`), zero raw CoT/PII exposure, sanitized local fallback |
+| **Container Runtime** | Docker (`Dockerfile`, `docker-compose.yml`) | Non-root `python:3.12-slim` image running `uvicorn backend.app.main:app` with `/api/health` check, orchestrated with `pgvector/pgvector:pg16` and `redis:7-alpine` via env-parameterized local defaults |
+
+## Modular Backend Packages
+
+- **`backend/app/graph/nodes/`**:
+  - `intake.py`: `resolve_node_runtime`, `_holistic_priority`, `intake_node`, `structured_validation_node`, `_apply_citizen_resume_edits`, `citizen_confirmation_node`
+  - `policy.py`: `policy_gate_node`, `human_review_node`
+  - `enrichment.py`: `retrieval_node`, `duplicate_detection_node`, `sla_prediction_node`, `route_after_enrichment`
+  - `execution.py`: `routing_node`, `action_node`, `_persist_grievance_record`, `_persist_duplicates_and_alerts`, `persist_and_finalize_node`, `serialize_state_for_checkpoint`
+  - `__init__.py`: re-exports all 12 workflow node/router symbols plus helper utilities for backwards compatibility
+- **`backend/app/services/grievance_presenter.py`**:
+  - Exposes `build_policy_receipt`, `assemble_grievance_out`, `build_grievance_out`, `build_grievance_out_batch`, and `build_citizen_status_out`, keeping `api/routes/intake.py` and `api/routes/grievances.py` thin with zero cross-route imports.
+- **Runtime Hardening (`backend/app/config.py`, `backend/app/main.py`)**:
+  - Configurable sliding-window rate limiter (`intake_rate_limit_enabled: bool = True`, `intake_rate_limit_per_minute: int = 60`) protecting `/api/intake/draft` and `/api/intake/voice`.
+  - `APScheduler` (`apscheduler>=3.10.4`) wired into FastAPI `lifespan` to run `_run_sla_monitor_tick` every 15 minutes and report status via `/api/health`.
 
 ## Unified LangGraph Workflow
 

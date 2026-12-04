@@ -145,6 +145,15 @@ def health_check(db: Session = Depends(get_db)) -> dict[str, object]:
     except Exception as exc:
         sla_mon_status = {"status": "unknown", "detail": str(exc)}
 
+    # --- Sensitive-case ML classifier ---
+    ml_status: dict[str, object]
+    try:
+        from backend.app.ml.sensitive_classifier import get_classifier_status
+
+        ml_status = get_classifier_status(settings)
+    except Exception as exc:
+        ml_status = {"status": "unknown", "detail": str(exc)}
+
     # Aggregate overall status
     overall = "ok"
     if db_status.get("status") == "error":
@@ -163,6 +172,7 @@ def health_check(db: Session = Depends(get_db)) -> dict[str, object]:
             "cache": cache_status,
             "langfuse": lf_status,
             "sla_monitor": sla_mon_status,
+            "sensitive_classifier": ml_status,
         },
         "disclaimer": (
             "All dataset records, SLAs, department contacts, and work orders are synthetic "

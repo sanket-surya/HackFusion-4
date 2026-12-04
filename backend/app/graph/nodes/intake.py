@@ -1,0 +1,324 @@
+"""Stage 1 LangGraph nodes: intake extraction, structured validation, and citizen confirmation."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from langchain_core.runnables import RunnableConfig
+from langgraph.types import interrupt
+from sqlalchemy.orm import Session
+
+from backend.app.config import Settings, get_settings
+from backend.app.db.models import CategoryMaster, DepartmentDirectory
+from backend.app.graph.state import GrievanceState
+from backend.app.observability.langfuse_client import SpanTimer, TraceSession
+from backend.app.policy.confidence import evaluate_confidence
+from backend.app.services.audit import append_audit_event as _record_audit
+from backend.app.services.intake_llm import (
+    detect_language,
+    extract_location_components,
+    run_structured_intake,
+)
+
+
+def resolve_node_runtime(
+    config: RunnableConfig | None = None,
+    *,
+    session: Session | None = None,
+    settings: Settings | None = None,
+) -> tuple[Session, Settings]:
+    """Resolve DB session and Settings from RunnableConfig with optional fallback defaults."""
+    configurable = (config or {}).get("configurable") or {}
+    resolved_session = configurable.get("db_session") or session
+    if resolved_session is None:
+        raise ValueError(
+            "Database session must be provided via config['configurable']['db_session'] "
+            "or default session."
+        )
+    resolved_settings = configurable.get("settings") or settings or get_settings()
+    return resolved_session, resolved_settings
+
+
+def _holistic_priority(default_priority: str, *, sentiment: str, affected_scope: str) -> str:
+    """Adjust priority holistically using severity, sentiment, and affected population scope."""
+    rank = {"LOW": 0, "MEDIUM": 1, "HIGH": 2, "CRITICAL": 3}
+    inv = {0: "LOW", 1: "MEDIUM", 2: "HIGH", 3: "CRITICAL"}
+    base = rank.get(default_priority, 1)
+    is_public_urgent = affected_scope == "PUBLIC_HAZARD" or (
+        sentiment == "URGENT" and affected_scope == "LOCALITY"
+    )
+    if is_public_urgent:
+        base = max(base, 2)
+    return inv[base]
+
+
+def intake_node(
+    state: GrievanceState,
+    config: RunnableConfig,
+    *,
+    session: Session | None = None,
+    settings: Settings | None = None,
+) -> GrievanceState:
+    """Node 1: Structured intake bounded to DB category_master + Langfuse generation span."""
+    timer = SpanTimer()
+    db_session, cfg = resolve_node_runtime(config, session=session, settings=settings)
+    grievance_id = state["grievance_id"]
+    trace = TraceSession.load_or_create(
+        grievance_id=grievance_id,
+        trace_id=state.get("trace_id"),
+        settings=cfg,
+    )
+
+    lang = detect_language(state["original_text"], state.get("language", "en"))
+    extracted, meta = run_structured_intake(
+        db_session,
+        complaint_text=state["original_text"],
+        language=lang,
+        location_hint=state.get("location"),
+        taluka_hint=state.get("taluka"),
+        locality_hint=state.get("locality"),
+        settings=cfg,
+    )
+
+    cat: CategoryMaster | None = (
+        db_session.get(CategoryMaster, extracted.category_id) if extracted.category_id else None
+    )
+    dept: DepartmentDirectory | None = (
+        db_session.get(DepartmentDirectory, cat.responsible_department_id) if cat else None
+    )
+
+    raw_conf = (
+        state["confidence_override"]
+        if "confidence_override" in state and state["confidence_override"] is not None
+        else extracted.confidence
+    )
+    conf, conf_level = evaluate_confidence(raw_conf)
+
+    token_usage = {
+        "prompt_tokens": meta.prompt_tokens,
+        "completion_tokens": meta.completion_tokens,
+        "total_tokens": meta.total_tokens,
+    }
+    trace.record_span(
+        "intake_generation",
+        latency_ms=timer.elapsed_ms(),
+        is_generation=True,
+        model_name=meta.model_name,
+        token_usage=token_usage,
+        attributes={
+            "prompt_version": "intake-v1.0",
+            "llm_mode": meta.llm_mode,
+            "confidence": conf,
+            "confidence_level": conf_level,
+            "category_suggestion": cat.category_id if cat else None,
+            "language": lang,
+        },
+    )
+
+    return {
+        **state,
+        "language": lang,
+        "description": extracted.description,
+        "category_id": cat.category_id if cat else None,
+        "subcategory": cat.subcategory if cat else None,
+        "department_id": dept.department_id if dept else None,
+        "taluka": extracted.taluka,
+        "locality": extracted.locality,
+        "location": extracted.location,
+        "urgency": extracted.urgency,
+        "priority": _holistic_priority(
+            cat.default_priority if cat else extracted.urgency,
+            sentiment=extracted.sentiment,
+            affected_scope=extracted.affected_scope,
+        ),
+        "sentiment": extracted.sentiment,
+        "affected_scope": extracted.affected_scope,
+        "confidence": conf,
+        "confidence_level": conf_level,
+        "missing_information": extracted.missing_information,
+        "sensitive": bool(cat.sensitive) if cat else False,
+        "identity_hiding": bool(cat.identity_hiding) if cat else False,
+        "auto_resolution_allowed": bool(cat.auto_resolution_allowed) if cat else False,
+        "sla_days": cat.sla_days if cat else None,
+        "concise_rationale": extracted.concise_rationale,
+        "llm_mode": meta.llm_mode,
+        "model_name": meta.model_name,
+        "token_usage": token_usage,
+        "trace_id": trace.trace_id,
+        "status": "DRAFT",
+    }
+
+
+def structured_validation_node(
+    state: GrievanceState,
+    config: RunnableConfig,
+    *,
+    session: Session | None = None,
+    settings: Settings | None = None,
+) -> GrievanceState:
+    """Node 2: Validate structured fields, confidence contract, and DB category existence."""
+    timer = SpanTimer()
+    db_session, cfg = resolve_node_runtime(config, session=session, settings=settings)
+    errors = list(state.get("errors", []))
+
+    raw_conf = (
+        state["confidence_override"]
+        if "confidence_override" in state
+        else state.get("confidence")
+    )
+    conf, conf_level = evaluate_confidence(raw_conf)
+
+    cat: CategoryMaster | None = (
+        db_session.get(CategoryMaster, state["category_id"]) if state.get("category_id") else None
+    )
+    if state.get("category_id") and cat is None:
+        errors.append(f"Invalid category_id {state.get('category_id')} not in category_master.")
+
+    if conf_level == "INVALID":
+        errors.append("Confidence is missing, malformed, or out of [0, 1] range.")
+
+    trace = TraceSession.load_or_create(
+        grievance_id=state["grievance_id"],
+        trace_id=state.get("trace_id"),
+        settings=cfg,
+    )
+    span_name = (
+        "post_confirmation_validation"
+        if state.get("status") not in {None, "", "DRAFT"}
+        else "structured_output_validation"
+    )
+    trace.record_span(
+        span_name,
+        latency_ms=timer.elapsed_ms(),
+        attributes={
+            "valid_category": cat is not None,
+            "confidence": conf,
+            "confidence_level": conf_level,
+            "missing_information": state.get("missing_information", []),
+            "error_count": len(errors),
+        },
+    )
+
+    resolved_priority = _holistic_priority(
+        cat.default_priority if cat else state.get("priority", "MEDIUM"),
+        sentiment=state.get("sentiment", "CONCERNED"),
+        affected_scope=state.get("affected_scope", "LOCALITY"),
+    )
+
+    return {
+        **state,
+        "confidence": conf,
+        "confidence_level": conf_level,
+        "subcategory": cat.subcategory if cat else state.get("subcategory"),
+        "sensitive": bool(cat.sensitive) if cat else False,
+        "identity_hiding": bool(cat.identity_hiding) if cat else False,
+        "auto_resolution_allowed": bool(cat.auto_resolution_allowed) if cat else False,
+        "department_id": cat.responsible_department_id if cat else state.get("department_id"),
+        "sla_days": cat.sla_days if cat else state.get("sla_days"),
+        "priority": resolved_priority,
+        "errors": errors,
+        "status": "AWAITING_CONFIRMATION" if not state.get("citizen_confirmed") else "CONFIRMED",
+    }
+
+
+def _apply_citizen_resume_edits(
+    session: Session, state: GrievanceState, resume_payload: dict[str, Any]
+) -> GrievanceState:
+    """Merge citizen confirmation updates/edits back into GrievanceState cleanly."""
+    updated: GrievanceState = {**state}
+    if resume_payload.get("description"):
+        updated["description"] = str(resume_payload["description"])
+    if resume_payload.get("category_id"):
+        updated["category_id"] = str(resume_payload["category_id"])
+    if resume_payload.get("subcategory"):
+        updated["subcategory"] = str(resume_payload["subcategory"])
+    if resume_payload.get("location") is not None:
+        loc_str = str(resume_payload["location"])
+        updated["location"] = loc_str
+        if resume_payload.get("taluka") is None and resume_payload.get("locality") is None:
+            parsed_tal, parsed_loc, parsed_fmt = extract_location_components(session, loc_str)
+            if parsed_tal is not None:
+                updated["taluka"] = parsed_tal
+            if parsed_loc is not None:
+                updated["locality"] = parsed_loc
+            if parsed_fmt is not None:
+                updated["location"] = parsed_fmt
+    if resume_payload.get("taluka") is not None:
+        updated["taluka"] = str(resume_payload["taluka"])
+    if resume_payload.get("locality") is not None:
+        updated["locality"] = str(resume_payload["locality"])
+    if resume_payload.get("urgency"):
+        updated["urgency"] = str(resume_payload["urgency"])
+    if "citizen_confirmed" in resume_payload:
+        updated["citizen_confirmed"] = bool(resume_payload["citizen_confirmed"])
+    if "disputed" in resume_payload:
+        updated["disputed"] = bool(resume_payload["disputed"])
+    if "confidence_override" in resume_payload:
+        updated["confidence_override"] = resume_payload["confidence_override"]
+    return updated
+
+
+def citizen_confirmation_node(
+    state: GrievanceState,
+    config: RunnableConfig,
+    *,
+    session: Session | None = None,
+    settings: Settings | None = None,
+) -> GrievanceState:
+    """Node 3: Native LangGraph interrupt() for citizen confirmation, then post-edit sync."""
+    db_session, cfg = resolve_node_runtime(config, session=session, settings=settings)
+    resume_data = interrupt(
+        {
+            "thread_id": state["thread_id"],
+            "grievance_id": state["grievance_id"],
+            "category_id": state.get("category_id"),
+            "confidence_level": state.get("confidence_level"),
+            "confirmation_required": True,
+        }
+    )
+
+    timer = SpanTimer()
+    working_state = (
+        _apply_citizen_resume_edits(db_session, state, resume_data)
+        if isinstance(resume_data, dict)
+        else dict(state)
+    )
+    # Re-validate after citizen confirmation/edits so category & confidence stay synchronized
+    working_state = structured_validation_node(
+        working_state, config, session=db_session, settings=cfg
+    )
+
+    confirmed = bool(working_state.get("citizen_confirmed", False))
+    audit_ids = list(working_state.get("audit_event_ids", []))
+    if confirmed:
+        aud_id = _record_audit(
+            db_session,
+            grievance_id=working_state["grievance_id"],
+            actor_type="CITIZEN",
+            actor_name=working_state.get("citizen_id", "demo-citizen"),
+            action="CITIZEN_CONFIRMATION",
+            output_summary=(
+                f"Citizen confirmed draft under {working_state.get('category_id')} "
+                f"(confidence={working_state.get('confidence_level')})."
+            ),
+            confidence=working_state.get("confidence"),
+            policy_result="CONFIRMED_FOR_POLICY_CHECK",
+        )
+        audit_ids.append(aud_id)
+
+    trace = TraceSession.load_or_create(
+        grievance_id=working_state["grievance_id"],
+        trace_id=working_state.get("trace_id"),
+        settings=cfg,
+    )
+    trace.record_span(
+        "citizen_confirmation",
+        latency_ms=timer.elapsed_ms(),
+        attributes={"citizen_confirmed": confirmed},
+    )
+
+    return {
+        **working_state,
+        "citizen_confirmed": confirmed,
+        "audit_event_ids": audit_ids,
+    }

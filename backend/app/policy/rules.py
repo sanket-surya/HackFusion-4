@@ -6,7 +6,9 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
+from backend.app.config import Settings
 from backend.app.db.models import CategoryMaster
+from backend.app.ml.sensitive_classifier import predict_sensitivity
 from backend.app.policy.confidence import evaluate_confidence
 from backend.app.schemas.policy import PolicyEvaluationResult
 
@@ -23,16 +25,31 @@ def evaluate_policy_gate(
     description: str | None,
     location: str | None,
     missing_information: list[str] | None,
+    complaint_text: str | None = None,
+    settings: Settings | None = None,
 ) -> PolicyEvaluationResult:
     """Evaluate deterministic safety and policy rules against DB category_master.
 
     Never hard-codes sensitive category IDs; always reads CategoryMaster from DB.
-    High confidence cannot override sensitive, identity-hiding, disputed, or
-    missing-information rules.
+    High confidence cannot override sensitive, identity-hiding, disputed,
+    ML sensitive-case guardrail, or missing-information rules.
     """
     confidence, confidence_level = evaluate_confidence(raw_confidence)
     blocking_flags: list[str] = []
     reasons: list[str] = []
+
+    ml_flagged = False
+    ml_prob: float | None = None
+    ml_thresh = 0.5
+    ml_model_name = "unavailable"
+    probe_text = (complaint_text or "").strip()
+    if probe_text:
+        ml_pred = predict_sensitivity(probe_text, settings=settings)
+        if ml_pred.model_loaded:
+            ml_flagged = ml_pred.is_sensitive
+            ml_prob = ml_pred.probability
+            ml_thresh = ml_pred.threshold
+            ml_model_name = ml_pred.model_name
 
     category: CategoryMaster | None = None
     if category_id:
@@ -41,16 +58,24 @@ def evaluate_policy_gate(
     if category is None:
         blocking_flags.append("UNKNOWN_CATEGORY")
         reasons.append("Selected category was not found in database category_master.")
+        if ml_flagged and ml_prob is not None:
+            blocking_flags.append("ML_SENSITIVE_CLASSIFIER_FLAG")
+            reasons.append(
+                f"Trained sensitive-case classifier also flagged safety risk "
+                f"(p={ml_prob:.2f} >= {ml_thresh:.2f}, model={ml_model_name})."
+            )
         return PolicyEvaluationResult(
             policy_decision="HUMAN_REVIEW_REQUIRED",
             policy_reason=" ".join(reasons),
             human_review_required=True,
-            sensitive=False,
-            identity_hiding=False,
+            sensitive=ml_flagged,
+            identity_hiding=ml_flagged,
             auto_resolution_allowed=False,
             blocking_flags=blocking_flags,
             confidence=confidence,
             confidence_level=confidence_level,
+            ml_sensitive_flagged=ml_flagged,
+            ml_sensitive_probability=ml_prob,
         )
 
     sensitive = bool(category.sensitive)
@@ -72,6 +97,17 @@ def evaluate_policy_gate(
     if not auto_resolution_allowed:
         blocking_flags.append("AUTO_RESOLUTION_DISABLED")
         reasons.append("category_master sets auto_resolution_allowed=False.")
+
+    # 1b. Dedicated trained ML sensitive-case guardrail (catches misclassified routine categories)
+    if ml_flagged and ml_prob is not None:
+        blocking_flags.append("ML_SENSITIVE_CLASSIFIER_FLAG")
+        if not sensitive:
+            sensitive = True
+            auto_resolution_allowed = False
+            reasons.append(
+                f"Trained sensitive-case classifier ({ml_model_name}) flagged potential protected "
+                f"content (p={ml_prob:.2f} >= {ml_thresh:.2f}); routing to mandatory human review."
+            )
 
     # 2. Confidence threshold enforcement
     if confidence_level in {"LOW", "INVALID"}:
@@ -127,6 +163,8 @@ def evaluate_policy_gate(
             blocking_flags=blocking_flags,
             confidence=confidence,
             confidence_level=confidence_level,
+            ml_sensitive_flagged=ml_flagged,
+            ml_sensitive_probability=ml_prob,
         )
 
     # Routine path: HIGH vs MEDIUM confidence handling
@@ -144,6 +182,8 @@ def evaluate_policy_gate(
             blocking_flags=["MEDIUM_CONFIDENCE_OFFICER_RECOMMENDED"],
             confidence=confidence,
             confidence_level=confidence_level,
+            ml_sensitive_flagged=ml_flagged,
+            ml_sensitive_probability=ml_prob,
         )
 
     return PolicyEvaluationResult(
@@ -159,4 +199,6 @@ def evaluate_policy_gate(
         blocking_flags=[],
         confidence=confidence,
         confidence_level=confidence_level,
+        ml_sensitive_flagged=ml_flagged,
+        ml_sensitive_probability=ml_prob,
     )

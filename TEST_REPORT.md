@@ -7,7 +7,8 @@ All checks below target the backend-only **FastAPI + Unified LangGraph + Langfus
 | Check | Command | Result | Scope |
 | --- | --- | --- | --- |
 | Dataset validation & seeding | `.\.venv\Scripts\python.exe scripts\seed_datasets.py --force` | Passed | 20 departments, 30 categories, 800 history rows, 800 embeddings; all 3 joins valid |
-| Backend unit & integration tests | `.\.venv\Scripts\python.exe -m pytest backend\tests -v` | **21 passed** | Datasets, confidence/policy, LangGraph Phase 2, RAG/duplicates/SLA, full API/redaction, security & Scenarios A/B/C, failover/SQLite+PostgreSQL, Langfuse v5 OTEL & JWT |
+| ML sensitive classifier | `.\.venv\Scripts\python.exe scripts\train_sensitive_classifier.py` | **Passed** | `ComplementNB` (`StratifiedGroupKFold` PR-AUC `0.8949`, ROC-AUC `0.9251`, Recall `0.8319`, threshold `0.45`) saved to `backend/app/ml/artifacts/` |
+| Backend unit & integration tests | `.\.venv\Scripts\python.exe -m pytest backend\tests -v` | **38 passed** | Datasets, policy/ML guardrail, LangGraph modular nodes, RAG/duplicates/SLA/surge, API/redaction, rate limit, failover, Langfuse v5 OTEL & JWT |
 | Python linter | `.\.venv\Scripts\python.exe -m ruff check --config backend\pyproject.toml backend scripts` | **All checks passed** | All Python modules in `backend/` and `scripts/` |
 | Evaluation harness | `.\.venv\Scripts\python.exe -m backend.app.evals.run_evals` | **4/4 passed** | Deterministic intake, policy gate, work-order authorization, and sensitivity checks across benchmark cases |
 | Demo Scenarios E2E | `.\.venv\Scripts\python.exe scripts\run_demos.py` | **Passed (exit 0)** | Scenario A (`ROUTINE_ELIGIBLE`), Scenario B (`HUMAN_REVIEW_REQUIRED` + public redaction), Scenario C (`POSSIBLE_RELATED` -> `PROBABLE_DUPLICATE` without silent merge) |
@@ -25,3 +26,5 @@ All checks below target the backend-only **FastAPI + Unified LangGraph + Langfus
 - `test_security_and_demos.py` (2 tests): Ensures no secret leaks in client code (no-op when backend-only) and runs all 3 demo scenarios end-to-end via `scripts/run_demos.py`.
 - `test_improvements.py` (3 tests): Dual-model failover + per-provider circuit breakers, PostgreSQL URL config & `SqlAlchemyCheckpointSaver` resume across instances, voice intake, metrics, redaction, and officer work orders.
 - `test_upgrades.py` (4 tests): Langfuse v5 OTel trace ID & sanitization, JWT enforcement when `DEMO_AUTH_ENABLED=false`, sentiment/policy receipt/incidents/notifications/hotspots, and workflow idempotency/priority sync/middleware.
+- `test_architecture_hardening.py` (4 tests): `detect_cluster_surge()` 30-day recurring surge alert, `_run_sla_monitor_tick()` overdue escalation + `AuditLog` write, HTTP `429` + `Retry-After` intake rate limiting, and AST/module guards for decoupled routes & `graph/nodes/`.
+- `test_sensitive_classifier.py` (13 tests): Artifact CV benchmark checks, routine EN/MR false-positive checks, paraphrased/MR sensitive detection, `evaluate_policy_gate` override of misclassified routine `C001`, and E2E draft/submit redaction + `/api/health` classifier readiness.

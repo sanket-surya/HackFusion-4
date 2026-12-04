@@ -21,17 +21,19 @@ backend/app/
                     #   work_orders, audit, traces, operations)
   db/               # SQLAlchemy 2.0 ORM models (13 tables), SQLite/PostgreSQL engine & LangGraph checkpointer
   evals/            # Offline/CI evaluation suite with optional Langfuse score logging
-  graph/            # Unified LangGraph StateGraph (native interrupt/Command) & shared finalizer
+  graph/            # Unified LangGraph StateGraph + modular nodes/ package & workflow.py
+  ml/               # Dedicated trained sensitive-case ML classifier (ComplementNB) + artifacts/
   observability/    # Langfuse v5 OTel wrapper + sanitized local JSON trace fallback
-  policy/           # Deterministic confidence validation & DB-backed policy gate
+  policy/           # Deterministic confidence validation & DB-backed policy gate + ML guardrail
   schemas/          # Pydantic v2 request/response contracts
   security/         # Shared JWT/JWKS + demo RBAC helpers (can_view_sensitive, require_officer)
-  services/         # audit, cache (HybridTTLCache), circuit_breaker, embeddings, intake_llm,
-                    #   RAG (PostgreSQL SQL RRF), duplicates + cluster surge, SLA, redaction, work_orders
+  services/         # audit, cache (HybridTTLCache), circuit_breaker, embeddings,
+                    #   grievance_presenter, intake_llm, RAG (PostgreSQL SQL RRF),
+                    #   duplicates + cluster surge, SLA, redaction, work_orders
 backend/alembic/    # Alembic DDL migrations targeting PostgreSQL or SQLite
-backend/tests/      # pytest suite (datasets, policy, LangGraph, RAG/SLA, API, security, improvements)
+backend/tests/      # pytest suite (38 tests across 10 modules)
 db/migrations/      # PostgreSQL + pgvector DDL, HNSW/GIN indexes, and session-GUC RLS policies
-scripts/            # Idempotent CSV seeder (seed_datasets.py) + Scenarios A/B/C demo runner
+scripts/            # CSV seeder (seed_datasets.py), ML trainer (train_sensitive_classifier.py), demos (run_demos.py)
 ```
 
 ## Quickstart (Local Prototype Mode — Zero External Credentials Required)
@@ -63,8 +65,11 @@ Health: `http://127.0.0.1:8000/api/health`
 # Lint
 .\.venv\Scripts\python.exe -m ruff check --config backend\pyproject.toml backend scripts
 
-# Tests (21 tests)
+# Tests (38 tests across 10 suites)
 .\.venv\Scripts\python.exe -m pytest backend\tests -v
+
+# Retrain / evaluate dedicated ML sensitive-case classifier
+.\.venv\Scripts\python.exe scripts\train_sensitive_classifier.py
 
 # Evaluation harness (4 benchmark cases)
 .\.venv\Scripts\python.exe -m backend.app.evals.run_evals

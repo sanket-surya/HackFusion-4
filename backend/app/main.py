@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import math
+import threading
 import time
+from collections import defaultdict, deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from uuid import uuid4
@@ -42,9 +45,40 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     stop_sla_monitor(scheduler)
 
 
+_RATE_LIMITED_INTAKE_PATHS = frozenset({"/api/intake/draft", "/api/intake/voice"})
+
+
+class _SlidingWindowRateLimiter:
+    """Thread-safe in-memory sliding-window rate limiter keyed by client IP."""
+
+    def __init__(self, max_requests: int, window_seconds: float = 60.0) -> None:
+        self.max_requests = max_requests
+        self.window_seconds = window_seconds
+        self._lock = threading.Lock()
+        self._hits: dict[str, deque[float]] = defaultdict(deque)
+
+    def allow(self, client_key: str) -> tuple[bool, int]:
+        """Record a hit if within limit; return (allowed, retry_after_seconds)."""
+        now = time.monotonic()
+        cutoff = now - self.window_seconds
+        with self._lock:
+            bucket = self._hits[client_key]
+            while bucket and bucket[0] <= cutoff:
+                bucket.popleft()
+            if len(bucket) >= self.max_requests:
+                retry_after = max(1, math.ceil(self.window_seconds - (now - bucket[0])))
+                return False, retry_after
+            bucket.append(now)
+            return True, 0
+
+
 def create_app() -> FastAPI:
     """Create configured FastAPI application."""
     settings = get_settings()
+    rate_limiter = _SlidingWindowRateLimiter(
+        max_requests=settings.intake_rate_limit_per_minute,
+        window_seconds=60.0,
+    )
     app = FastAPI(
         title=settings.app_name,
         version="0.1.0",
@@ -61,6 +95,30 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.middleware("http")
+    async def intake_rate_limit_middleware(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        if (
+            settings.intake_rate_limit_enabled
+            and request.method != "OPTIONS"
+            and request.url.path in _RATE_LIMITED_INTAKE_PATHS
+        ):
+            client_ip = request.client.host if request.client else "unknown"
+            allowed, retry_after = rate_limiter.allow(client_ip)
+            if not allowed:
+                return JSONResponse(
+                    status_code=429,
+                    content={
+                        "detail": (
+                            "Intake rate limit exceeded. Please wait before submitting again."
+                        )
+                    },
+                    headers={"Retry-After": str(retry_after)},
+                )
+        return await call_next(request)
 
     @app.middleware("http")
     async def request_correlation_middleware(

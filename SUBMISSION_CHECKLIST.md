@@ -2,11 +2,11 @@
 
 - [x] **Six Official Agentic AI Capabilities Implemented**
   - [x] Conversational Intake (`backend/app/services/intake_llm.py`, `POST /api/intake/draft`, `POST /api/intake/voice`)
-  - [x] Safety and Policy Enforcement (`backend/app/policy/confidence.py`, `backend/app/policy/rules.py`)
+  - [x] Safety and Policy Enforcement (`backend/app/policy/confidence.py`, `backend/app/policy/rules.py`, plus `backend/app/ml/sensitive_classifier.py` guardrail)
   - [x] Case Memory / RAG (`backend/app/services/rag.py` with `"Supporting evidence only. Not a final decision."`)
   - [x] Duplicate Detection and Grouping (`backend/app/services/duplicates.py` preserving all IDs; never silently merging)
   - [x] Predictive Intelligence (`backend/app/services/sla.py` with `is_recommendation=True`)
-  - [x] Real-World Action / Tool Use (`backend/app/graph/nodes.py` simulated work orders only for cleared routine cases)
+  - [x] Real-World Action / Tool Use (`backend/app/graph/nodes/execution.py` simulated work orders only for cleared routine cases)
 - [x] **Dataset Integrity & Source-of-Truth Compliance**
   - [x] Loaded 20 departments, 30 categories, and 800 synthetic grievance-history records without modifying original IDs
   - [x] Validated all 3 required joins and verified `is_real_contact=False` on all departments
@@ -23,5 +23,5 @@
   - [x] PostgreSQL + pgvector + session-GUC RLS SQL migrations (`db/migrations/001_init_schema.sql`, `db/migrations/002_rls_and_indexes.sql`) and Alembic (`backend/alembic/`) with local SQLite default
 - [x] **Verification & Documentation**
   - [x] `.env.example` provided; zero secrets committed
-  - [x] `pytest` (`21 passed`), `ruff`, `backend.app.evals.run_evals` (`4/4` passing), and `scripts/run_demos.py` (Scenarios A/B/C) verified for the backend-only submission
+  - [x] `pytest` (`38 passed`), `ruff`, `backend.app.evals.run_evals` (`4/4` passing), `scripts/train_sensitive_classifier.py`, and `scripts/run_demos.py` (Scenarios A/B/C) verified for the backend-only submission
   - [x] Complete documentation suite (`README.md`, `ARCHITECTURE.md`, `SAFETY_AND_RESPONSIBLE_AI.md`, `DATASET_USAGE.md`, `API_DOCUMENTATION.md`, `DEMO_SCRIPT.md`, `TEST_REPORT.md`, `LIMITATIONS.md`) and `.github/workflows/ci.yml`
