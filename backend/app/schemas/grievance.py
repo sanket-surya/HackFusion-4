@@ -26,6 +26,7 @@ class DuplicateMatchOut(BaseModel):
     new_grievance_id: str
     related_grievance_id: str
     related_source_type: str
+    related_status: str | None = None
     duplicate_score: float
     text_similarity: float
     location_similarity: float
@@ -144,6 +145,11 @@ class GrievanceOut(BaseModel):
     duplicate_score: float = 0.0
     work_orders: list[WorkOrderOut] = Field(default_factory=list)
     policy_receipt: PolicyReceiptOut | None = None
+    is_ai_recommendation: bool = True
+    ai_disclaimer: str = (
+        "AI-generated summary, classification, and risk scores are advisory recommendations only, "
+        "not verified facts."
+    )
     ai_notice: str = (
         "AI outputs, confidence, retrieved cases, and SLA predictions are recommendations, "
         "not verified facts. All data and actions are synthetic prototype demonstrations."

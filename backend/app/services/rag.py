@@ -37,8 +37,9 @@ def _postgres_rrf_candidate_ids(
     query_vec: list[float],
     query_text: str,
     limit: int,
+    cutoff_date: date | None = None,
 ) -> list[str] | None:
-    """Execute PostgreSQL pgvector HNSW + GIN tsvector Reciprocal Rank Fusion (RRF) CTE."""
+    """Execute PostgreSQL pgvector HNSW + GIN simple-tsvector Reciprocal Rank Fusion (RRF) CTE."""
     vec_literal = "[" + ",".join(f"{x:.6f}" for x in query_vec) + "]"
     sql = text(
         """
@@ -47,18 +48,28 @@ def _postgres_rrf_candidate_ids(
                 ORDER BY embedding <=> CAST(:qvec AS vector)
             ) AS v_rank
             FROM grievance_embeddings
+            WHERE (
+                CAST(:cutoff AS DATE) IS NULL
+                OR submission_date IS NULL
+                OR submission_date >= CAST(:cutoff AS DATE)
+            )
             ORDER BY embedding <=> CAST(:qvec AS vector)
             LIMIT 40
         ),
         fts_ranked AS (
             SELECT id, ROW_NUMBER() OVER (
                 ORDER BY ts_rank_cd(
-                    to_tsvector('english', search_text),
-                    plainto_tsquery('english', :qtext)
+                    to_tsvector('simple', search_text),
+                    plainto_tsquery('simple', :qtext)
                 ) DESC
             ) AS f_rank
             FROM grievance_embeddings
-            WHERE to_tsvector('english', search_text) @@ plainto_tsquery('english', :qtext)
+            WHERE to_tsvector('simple', search_text) @@ plainto_tsquery('simple', :qtext)
+              AND (
+                  CAST(:cutoff AS DATE) IS NULL
+                  OR submission_date IS NULL
+                  OR submission_date >= CAST(:cutoff AS DATE)
+              )
             LIMIT 40
         ),
         fused AS (
@@ -74,7 +85,8 @@ def _postgres_rrf_candidate_ids(
         """
     )
     rows = session.execute(
-        sql, {"qvec": vec_literal, "qtext": query_text, "lim": limit}
+        sql,
+        {"qvec": vec_literal, "qtext": query_text, "lim": limit, "cutoff": cutoff_date},
     ).scalars().all()
     return [str(r) for r in rows]
 
@@ -99,6 +111,12 @@ def retrieve_supporting_cases(
     cfg = settings or get_settings()
     query_vec = compute_embedding(query_text, dim=cfg.embedding_dim)
 
+    cutoff = (
+        date.today() - timedelta(days=window_days)
+        if window_days is not None and window_days > 0
+        else None
+    )
+
     candidates: list[GrievanceEmbedding] = []
     dialect_name = session.bind.dialect.name if session.bind is not None else "sqlite"
     if dialect_name == "postgresql":
@@ -108,11 +126,11 @@ def retrieve_supporting_cases(
                 query_vec=query_vec,
                 query_text=query_text,
                 limit=max(top_k * 8, 40),
+                cutoff_date=cutoff,
             )
             if rrf_ids:
                 stmt_pg = select(GrievanceEmbedding).where(GrievanceEmbedding.id.in_(rrf_ids))
-                if window_days is not None and window_days > 0:
-                    cutoff = date.today() - timedelta(days=window_days)
+                if cutoff is not None:
                     stmt_pg = stmt_pg.where(
                         (GrievanceEmbedding.submission_date.is_(None))
                         | (GrievanceEmbedding.submission_date >= cutoff)
@@ -123,8 +141,7 @@ def retrieve_supporting_cases(
 
     if not candidates:
         stmt = select(GrievanceEmbedding)
-        if window_days is not None and window_days > 0:
-            cutoff = date.today() - timedelta(days=window_days)
+        if cutoff is not None:
             stmt = stmt.where(
                 (GrievanceEmbedding.submission_date.is_(None))
                 | (GrievanceEmbedding.submission_date >= cutoff)

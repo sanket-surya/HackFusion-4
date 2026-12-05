@@ -6,13 +6,10 @@ from langchain_core.runnables import RunnableConfig
 from sqlalchemy.orm import Session
 
 from backend.app.config import Settings
-from backend.app.db.models import DepartmentDirectory
 from backend.app.graph.nodes.intake import resolve_node_runtime
 from backend.app.graph.state import GrievanceState
 from backend.app.observability.langfuse_client import SpanTimer, TraceSession
 from backend.app.policy.rules import evaluate_policy_gate
-from backend.app.services.audit import append_audit_event as _record_audit
-from backend.app.services.work_orders import record_simulated_notification
 
 
 def policy_gate_node(
@@ -44,19 +41,18 @@ def policy_gate_node(
         settings=cfg,
     )
 
-    audit_ids = list(state.get("audit_event_ids", []))
-    aud_id = _record_audit(
-        db_session,
-        grievance_id=state["grievance_id"],
-        actor_type="POLICY_ENGINE",
-        actor_name="deterministic-policy-gate",
-        model_name=state.get("model_name"),
-        action="POLICY_GATE_EVALUATION",
-        output_summary=result.policy_reason,
-        confidence=result.confidence,
-        policy_result=result.policy_decision,
+    pending_audits = list(state.get("pending_audit_events", []))
+    pending_audits.append(
+        {
+            "actor_type": "POLICY_ENGINE",
+            "actor_name": "deterministic-policy-gate",
+            "model_name": state.get("model_name"),
+            "action": "POLICY_GATE_EVALUATION",
+            "output_summary": result.policy_reason,
+            "confidence": result.confidence,
+            "policy_result": result.policy_decision,
+        }
     )
-    audit_ids.append(aud_id)
 
     trace = TraceSession.load_or_create(
         grievance_id=state["grievance_id"],
@@ -93,8 +89,21 @@ def policy_gate_node(
         "human_review_required": result.human_review_required,
         "officer_review_recommended": result.policy_decision == "OFFICER_REVIEW_RECOMMENDED",
         "blocking_flags": result.blocking_flags,
-        "audit_event_ids": audit_ids,
+        "ml_sensitive_flagged": result.ml_sensitive_flagged,
+        "pending_audit_events": pending_audits,
     }
+
+
+def route_after_policy(state: GrievanceState) -> str:
+    """Short-circuit unconfirmed/incomplete/invalid cases directly to human review."""
+    flags = set(state.get("blocking_flags") or [])
+    if flags & {
+        "CITIZEN_CONFIRMATION_REQUIRED",
+        "MISSING_CRITICAL_INFORMATION",
+        "CONFIDENCE_INVALID",
+    }:
+        return "human_review_node"
+    return "retrieval_node"
 
 
 def human_review_node(
@@ -106,9 +115,10 @@ def human_review_node(
 ) -> GrievanceState:
     """Node 8A: Route sensitive, uncertain, unconfirmed, disputed, or duplicate cases."""
     timer = SpanTimer()
-    db_session, cfg = resolve_node_runtime(config, session=session, settings=settings)
+    _, cfg = resolve_node_runtime(config, session=session, settings=settings)
     grievance_id = state["grievance_id"]
-    audit_ids = list(state.get("audit_event_ids", []))
+    pending_audits = list(state.get("pending_audit_events", []))
+    pending_notifs = list(state.get("pending_notifications", []))
 
     final_status = (
         "AWAITING_CONFIRMATION"
@@ -116,38 +126,32 @@ def human_review_node(
         else "HUMAN_REVIEW_REQUIRED"
     )
 
-    aud_id = _record_audit(
-        db_session,
-        grievance_id=grievance_id,
-        actor_type="AI_SYSTEM_DEMO",
-        actor_name="langgraph-human-review-router",
-        model_name=state.get("model_name"),
-        action="ROUTE_TO_HUMAN_REVIEW",
-        output_summary=(
-            f"Queued for mandatory human review ({final_status}). "
-            "No automatic work order or auto-closure permitted."
-        ),
-        confidence=state.get("confidence"),
-        policy_result=state.get("policy_decision"),
-        tool_name="create_mock_work_order",
-        tool_result="BLOCKED_BY_POLICY_HUMAN_REVIEW_REQUIRED",
+    pending_audits.append(
+        {
+            "actor_type": "AI_SYSTEM_DEMO",
+            "actor_name": "langgraph-human-review-router",
+            "model_name": state.get("model_name"),
+            "action": "ROUTE_TO_HUMAN_REVIEW",
+            "output_summary": (
+                f"Queued for mandatory human review ({final_status}). "
+                "No automatic work order or auto-closure permitted."
+            ),
+            "confidence": state.get("confidence"),
+            "policy_result": state.get("policy_decision"),
+            "tool_name": "create_mock_work_order",
+            "tool_result": "BLOCKED_BY_POLICY_HUMAN_REVIEW_REQUIRED",
+        }
     )
-    audit_ids.append(aud_id)
 
     if final_status == "HUMAN_REVIEW_REQUIRED":
-        dept_hr = (
-            db_session.get(DepartmentDirectory, state["department_id"])
-            if state.get("department_id")
-            else None
-        )
-        record_simulated_notification(
-            db_session,
-            grievance_id=grievance_id,
-            department=dept_hr,
-            message_summary=(
-                f"Simulated officer review alert for {grievance_id} ({final_status}). "
-                "Sensitive content withheld; external channels NOT contacted."
-            ),
+        pending_notifs.append(
+            {
+                "department_id": state.get("department_id"),
+                "message_summary": (
+                    f"Simulated officer review alert for {grievance_id} ({final_status}). "
+                    "Sensitive content withheld; external channels NOT contacted."
+                ),
+            }
         )
 
     trace = TraceSession.load_or_create(
@@ -194,5 +198,6 @@ def human_review_node(
         ),
         "work_order_created": False,
         "status": final_status,
-        "audit_event_ids": audit_ids,
+        "pending_audit_events": pending_audits,
+        "pending_notifications": pending_notifs,
     }

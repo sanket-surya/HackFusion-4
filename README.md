@@ -28,10 +28,11 @@ backend/app/
   schemas/          # Pydantic v2 request/response contracts
   security/         # Shared JWT/JWKS + demo RBAC helpers (can_view_sensitive, require_officer)
   services/         # audit, cache (HybridTTLCache), circuit_breaker, embeddings,
-                    #   grievance_presenter, intake_llm, RAG (PostgreSQL SQL RRF),
-                    #   duplicates + cluster surge, SLA, redaction, work_orders
+                    #   grievance_lifecycle, grievance_presenter, intake_llm,
+                    #   RAG (PostgreSQL SQL RRF), duplicates + cluster surge,
+                    #   SLA, sla_monitor, redaction, work_orders
 backend/alembic/    # Alembic DDL migrations targeting PostgreSQL or SQLite
-backend/tests/      # pytest suite (38 tests across 10 modules)
+backend/tests/      # pytest suite (43 tests across 11 modules)
 db/migrations/      # PostgreSQL + pgvector DDL, HNSW/GIN indexes, and session-GUC RLS policies
 scripts/            # CSV seeder (seed_datasets.py), ML trainer (train_sensitive_classifier.py), demos (run_demos.py)
 ```
@@ -65,7 +66,7 @@ Health: `http://127.0.0.1:8000/api/health`
 # Lint
 .\.venv\Scripts\python.exe -m ruff check --config backend\pyproject.toml backend scripts
 
-# Tests (38 tests across 10 suites)
+# Tests (43 tests across 11 suites)
 .\.venv\Scripts\python.exe -m pytest backend\tests -v
 
 # Retrain / evaluate dedicated ML sensitive-case classifier
@@ -91,7 +92,7 @@ Health: `http://127.0.0.1:8000/api/health`
 | `GET` | `/api/health` | Health check with DB status |
 | `GET` | `/docs` | Interactive Swagger UI |
 | `POST` | `/api/intake/draft` | Draft extraction (pauses on LangGraph `interrupt()`) |
-| `POST` | `/api/intake/voice` | Voice transcription + structured draft (`mock` / Gemini audio) |
+| `POST` | `/api/intake/voice` | Voice transcription + draft inside LangGraph (`voice_transcribe_node`) |
 | `GET` | `/api/intake/status/{grievance_id}` | Citizen status, SLA countdown, and redacted timeline |
 | `POST` | `/api/grievances` | Confirm & resume LangGraph workflow (`Command(resume=...)`) |
 | `GET` | `/api/grievances` | List/search grievances (batched, role-aware redaction) |

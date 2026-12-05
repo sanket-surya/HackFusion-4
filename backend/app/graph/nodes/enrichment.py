@@ -11,7 +11,6 @@ from backend.app.config import Settings
 from backend.app.graph.nodes.intake import resolve_node_runtime
 from backend.app.graph.state import GrievanceState
 from backend.app.observability.langfuse_client import SpanTimer, TraceSession
-from backend.app.services.audit import append_audit_event as _record_audit
 from backend.app.services.duplicates import detect_cluster_surge, detect_duplicate_candidates
 from backend.app.services.rag import retrieve_supporting_cases
 from backend.app.services.sla import compute_category_sla, count_overdue_related_history
@@ -27,7 +26,11 @@ def retrieval_node(
     """Node 5: Hybrid Case Memory / RAG retrieval (supporting evidence only)."""
     timer = SpanTimer()
     db_session, cfg = resolve_node_runtime(config, session=session, settings=settings)
-    is_protected = bool(state.get("sensitive") or state.get("identity_hiding"))
+    is_protected = bool(
+        state.get("sensitive")
+        or state.get("identity_hiding")
+        or state.get("ml_sensitive_flagged")
+    )
     query_text = (
         f"{state.get('subcategory') or ''} {state.get('taluka') or ''}".strip()
         if is_protected
@@ -73,7 +76,11 @@ def duplicate_detection_node(
     """Node 6: Non-destructive duplicate scoring + chronic cluster-surge escalation."""
     timer = SpanTimer()
     db_session, cfg = resolve_node_runtime(config, session=session, settings=settings)
-    is_protected = bool(state.get("sensitive") or state.get("identity_hiding"))
+    is_protected = bool(
+        state.get("sensitive")
+        or state.get("identity_hiding")
+        or state.get("ml_sensitive_flagged")
+    )
     sub_dt = datetime.fromisoformat(
         state.get("submission_date") or datetime.now(UTC).isoformat()
     )
@@ -108,7 +115,7 @@ def duplicate_detection_node(
     human_review_required = bool(state.get("human_review_required", False))
     officer_recommended = bool(state.get("officer_review_recommended", False))
     priority = state.get("priority", "MEDIUM")
-    audit_ids = list(state.get("audit_event_ids", []))
+    pending_audits = list(state.get("pending_audit_events", []))
 
     if max_score >= 0.85 and policy_decision in {"ROUTINE_ELIGIBLE", "OFFICER_REVIEW_RECOMMENDED"}:
         policy_decision = "DUPLICATE_ALERT_HUMAN_REVIEW"
@@ -129,22 +136,21 @@ def duplicate_detection_node(
         rank = {"LOW": 0, "MEDIUM": 1, "HIGH": 2, "CRITICAL": 3}
         if rank.get(priority, 1) < 2:
             priority = "HIGH"
-        aud_id = _record_audit(
-            db_session,
-            grievance_id=state["grievance_id"],
-            actor_type="AI_SYSTEM_DEMO",
-            actor_name="cluster-surge-detector",
-            action="CLUSTER_SURGE_ALERT",
-            output_summary=(
-                f"Detected {surge_count} recent grievances in same locality/category (30d window); "
-                f"escalated priority to {priority}."
-            ),
-            confidence=state.get("confidence"),
-            policy_result=policy_decision,
-            tool_name="detect_cluster_surge",
-            tool_result=f"SURGE:{surge_count}",
+        pending_audits.append(
+            {
+                "actor_type": "AI_SYSTEM_DEMO",
+                "actor_name": "cluster-surge-detector",
+                "action": "CLUSTER_SURGE_ALERT",
+                "output_summary": (
+                    f"Detected {surge_count} recent grievances in same locality/category "
+                    f"(30d window); escalated priority to {priority}."
+                ),
+                "confidence": state.get("confidence"),
+                "policy_result": policy_decision,
+                "tool_name": "detect_cluster_surge",
+                "tool_result": f"SURGE:{surge_count}",
+            }
         )
-        audit_ids.append(aud_id)
 
     trace = TraceSession.load_or_create(
         grievance_id=state["grievance_id"],
@@ -171,7 +177,7 @@ def duplicate_detection_node(
         "human_review_required": human_review_required,
         "officer_review_recommended": officer_recommended,
         "priority": priority,
-        "audit_event_ids": audit_ids,
+        "pending_audit_events": pending_audits,
     }
 
 
@@ -202,25 +208,24 @@ def sla_prediction_node(
         db_session, category_id=state.get("category_id"), locality=state.get("locality")
     )
 
-    audit_ids = list(state.get("audit_event_ids", []))
+    pending_audits = list(state.get("pending_audit_events", []))
     if sla_risk in {"AT_RISK", "OVERDUE"} or overdue_history > 0:
-        aud_id = _record_audit(
-            db_session,
-            grievance_id=state["grievance_id"],
-            actor_type="AI_SYSTEM_DEMO",
-            actor_name="sla-prediction-engine",
-            action="CREATE_SLA_ALERT",
-            output_summary=(
-                f"Demo SLA prediction={sla_risk} (sla_days={sla_days}, "
-                f"remaining_days={remaining_days}, related_overdue_history={overdue_history}). "
-                "Recommendation only."
-            ),
-            confidence=state.get("confidence"),
-            policy_result=state.get("policy_decision"),
-            tool_name="create_sla_alert",
-            tool_result=f"ALERT:{sla_risk}",
+        pending_audits.append(
+            {
+                "actor_type": "AI_SYSTEM_DEMO",
+                "actor_name": "sla-prediction-engine",
+                "action": "CREATE_SLA_ALERT",
+                "output_summary": (
+                    f"Demo SLA prediction={sla_risk} (sla_days={sla_days}, "
+                    f"remaining_days={remaining_days}, related_overdue_history={overdue_history}). "
+                    "Recommendation only."
+                ),
+                "confidence": state.get("confidence"),
+                "policy_result": state.get("policy_decision"),
+                "tool_name": "create_sla_alert",
+                "tool_result": f"ALERT:{sla_risk}",
+            }
         )
-        audit_ids.append(aud_id)
 
     trace = TraceSession.load_or_create(
         grievance_id=state["grievance_id"],
@@ -244,14 +249,27 @@ def sla_prediction_node(
         "sla_days": sla_days,
         "due_date": due_dt.isoformat(),
         "sla_risk": sla_risk,
-        "audit_event_ids": audit_ids,
+        "pending_audit_events": pending_audits,
     }
 
 
-def route_after_enrichment(state: GrievanceState) -> str:
-    """Conditional edge routing cleared routine cases vs mandatory human review."""
+def route_after_retrieval(state: GrievanceState) -> str:
+    """Skip duplicate detection on protected cases; go straight to SLA prediction."""
     if (
-        state.get("policy_decision") in {"ROUTINE_ELIGIBLE", "OFFICER_REVIEW_RECOMMENDED"}
+        bool(state.get("sensitive"))
+        or bool(state.get("identity_hiding"))
+        or bool(state.get("ml_sensitive_flagged"))
+    ):
+        return "sla_prediction_node"
+    return "duplicate_detection_node"
+
+
+def route_after_enrichment(state: GrievanceState) -> str:
+    """Only HIGH-confidence ROUTINE_ELIGIBLE cases with duplicate_score < 0.85 auto-route."""
+    if (
+        state.get("policy_decision") == "ROUTINE_ELIGIBLE"
+        and state.get("confidence_level") == "HIGH"
+        and not bool(state.get("human_review_required", False))
         and float(state.get("duplicate_score", 0.0)) < 0.85
     ):
         return "routing_node"

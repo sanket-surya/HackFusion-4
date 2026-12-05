@@ -69,6 +69,11 @@ class IntakeDraftResponse(BaseModel):
     llm_mode: str
     trace_id: str | None = None
     data_origin: str = "SYNTHETIC_DEMO"
+    is_ai_recommendation: bool = True
+    ai_disclaimer: str = (
+        "AI-generated summary, classification, and risk scores are advisory recommendations only, "
+        "not verified facts."
+    )
 
 
 class VoiceIntakeRequest(BaseModel):

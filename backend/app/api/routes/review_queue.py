@@ -2,32 +2,21 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
-from uuid import uuid4
-
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from backend.app.db.models import (
-    CategoryMaster,
-    DepartmentDirectory,
-    Grievance,
-    ReviewQueueItem,
-    SlaPrediction,
-)
+from backend.app.db.models import Grievance, ReviewQueueItem
 from backend.app.db.session import get_db
 from backend.app.schemas.review import ReviewActionRequest, ReviewQueueItemOut
 from backend.app.security.auth import ActorContext, get_actor_context, require_officer
-from backend.app.services.audit import append_audit_event
-from backend.app.services.cache import get_cache
+from backend.app.services.grievance_lifecycle import VALID_REVIEW_ACTIONS
+from backend.app.services.grievance_lifecycle import (
+    act_on_review_item as apply_review_action,
+)
 from backend.app.services.redaction import REDACTED_TEXT
-from backend.app.services.sla import compute_category_sla
-from backend.app.services.work_orders import issue_simulated_work_order
 
 router = APIRouter(prefix="/api/review-queue", tags=["review-queue"])
-
-VALID_REVIEW_ACTIONS = {"APPROVE", "OVERRIDE", "REQUEST_INFO", "ESCALATE"}
 
 
 def _to_out(
@@ -129,137 +118,15 @@ def act_on_review_item(
         actor,
         detail="Review queue actions require an authorised officer.",
     )
-    action = payload.action.strip().upper()
-    if action not in VALID_REVIEW_ACTIONS:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                f"Invalid review action '{action}'. "
-                f"Must be one of {sorted(VALID_REVIEW_ACTIONS)}."
-            ),
+    try:
+        item, grievance = apply_review_action(
+            db, item_id=item_id, payload=payload, actor=actor
         )
-    if not payload.decision_summary.strip():
-        raise HTTPException(
-            status_code=400,
-            detail="A concise decision_summary is required for officer review actions.",
-        )
-
-    item = db.get(ReviewQueueItem, item_id)
-    if item is None:
-        raise HTTPException(status_code=404, detail=f"Review queue item {item_id} not found.")
-    grievance = db.get(Grievance, item.grievance_id)
-    if grievance is None:
-        raise HTTPException(status_code=404, detail=f"Grievance {item.grievance_id} not found.")
-
-    if payload.department_id:
-        dept = db.get(DepartmentDirectory, payload.department_id)
-        if dept is None:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Department {payload.department_id} does not exist.",
-            )
-        grievance.department_id = dept.department_id
-        grievance.department_assigned = dept.department_name
-
-    action_to_review_status = {
-        "APPROVE": "APPROVED",
-        "OVERRIDE": "OVERRIDDEN",
-        "REQUEST_INFO": "INFO_REQUESTED",
-        "ESCALATE": "ESCALATED",
-    }
-    action_to_grievance_status = {
-        "APPROVE": "OFFICER_APPROVED",
-        "OVERRIDE": "OFFICER_OVERRIDDEN",
-        "REQUEST_INFO": "CLARIFICATION_REQUESTED",
-        "ESCALATE": "ESCALATED_TO_SENIOR_OFFICER",
-    }
-
-    item.review_status = action_to_review_status[action]
-    item.decision_summary = payload.decision_summary.strip()[:500]
-    item.reviewed_by = actor.user_id
-    item.reviewed_at = datetime.now(UTC)
-
-    grievance.status = (
-        payload.new_status.strip().upper()
-        if payload.new_status
-        else action_to_grievance_status[action]
-    )
-
-    append_audit_event(
-        db,
-        grievance=grievance,
-        grievance_id=grievance.grievance_id,
-        actor_type="OFFICER",
-        actor_name=actor.user_id,
-        action=f"OFFICER_REVIEW_{action}",
-        output_summary=item.decision_summary,
-        confidence=grievance.confidence,
-        policy_result=grievance.policy_decision,
-        tool_name="review_queue_action",
-        tool_result=f"{item.review_status}:{grievance.status}",
-    )
-
-    if action == "APPROVE":
-        cat = (
-            db.get(CategoryMaster, grievance.category_id)
-            if grievance.category_id
-            else None
-        )
-        dept_id = grievance.department_id or (cat.responsible_department_id if cat else None)
-        if dept_id:
-            dept = db.get(DepartmentDirectory, dept_id)
-            grievance.department_id = dept_id
-            if dept and not grievance.department_assigned:
-                grievance.department_assigned = dept.department_name
-            issue_simulated_work_order(
-                db,
-                grievance_id=grievance.grievance_id,
-                department_id=dept_id,
-                subcategory=grievance.subcategory,
-                location=grievance.location,
-                category=cat,
-                actor_type="OFFICER",
-                actor_name=actor.user_id,
-                created_by=f"OFFICER:{actor.user_id}",
-                confidence=grievance.confidence,
-                policy_result=grievance.policy_decision,
-                grievance=grievance,
-                sensitive=grievance.sensitive,
-                identity_hiding=grievance.identity_hiding,
-            )
-            grievance.work_order_created = True
-            grievance.human_review_required = False
-            existing_sla = db.scalars(
-                select(SlaPrediction).where(
-                    SlaPrediction.grievance_id == grievance.grievance_id
-                )
-            ).first()
-            if existing_sla is None and grievance.category_id:
-                sla_info = compute_category_sla(
-                    db,
-                    category_id=grievance.category_id,
-                    submission_date=datetime.now(UTC),
-                    fallback_sla_days=int(grievance.sla_days or 5),
-                )
-                grievance.sla_days = sla_info["sla_days"]
-                grievance.due_date = sla_info["due_date"]
-                grievance.sla_risk = sla_info["sla_risk"]
-                db.add(
-                    SlaPrediction(
-                        id=f"SLA-{uuid4().hex[:12].upper()}",
-                        grievance_id=grievance.grievance_id,
-                        category_id=grievance.category_id,
-                        sla_days=int(sla_info["sla_days"]),
-                        submission_date=datetime.now(UTC),
-                        due_date=sla_info["due_date"],
-                        remaining_days=sla_info["remaining_days"],
-                        sla_risk=sla_info["sla_risk"],
-                        is_recommendation=True,
-                    )
-                )
-
-    db.commit()
-    get_cache().invalidate_prefix("hotspots:")
-    db.refresh(item)
-    db.refresh(grievance)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return _to_out(item, grievance)
+
+
+__all__ = ["VALID_REVIEW_ACTIONS", "act_on_review_item", "router"]

@@ -25,7 +25,10 @@ from backend.app.observability.langfuse_client import SpanTimer, TraceSession
 from backend.app.services.audit import append_audit_event as _record_audit
 from backend.app.services.cache import get_cache
 from backend.app.services.rag import index_live_grievance_embedding
-from backend.app.services.work_orders import issue_simulated_work_order
+from backend.app.services.work_orders import (
+    issue_simulated_work_order,
+    record_simulated_notification,
+)
 
 
 def routing_node(
@@ -80,48 +83,24 @@ def action_node(
     session: Session | None = None,
     settings: Settings | None = None,
 ) -> GrievanceState:
-    """Node 8B-2: Authorize & create simulated work order for cleared routine cases."""
+    """Node 8B-2: Authorize simulated work order for HIGH-confidence ROUTINE_ELIGIBLE cases."""
     timer = SpanTimer()
-    db_session, cfg = resolve_node_runtime(config, session=session, settings=settings)
+    _, cfg = resolve_node_runtime(config, session=session, settings=settings)
     grievance_id = state["grievance_id"]
-    audit_ids = list(state.get("audit_event_ids", []))
 
     can_create_wo = (
         bool(state.get("citizen_confirmed", False))
         and not bool(state.get("sensitive", False))
         and not bool(state.get("identity_hiding", False))
+        and not bool(state.get("ml_sensitive_flagged", False))
         and not bool(state.get("disputed", False))
-        and state.get("confidence_level") in {"HIGH", "MEDIUM"}
-        and state.get("policy_decision") in {"ROUTINE_ELIGIBLE", "OFFICER_REVIEW_RECOMMENDED"}
+        and not bool(state.get("human_review_required", False))
+        and state.get("confidence_level") == "HIGH"
+        and state.get("policy_decision") == "ROUTINE_ELIGIBLE"
         and bool(state.get("department_id"))
     )
 
     final_status = "SIMULATED_WORK_ORDER_CREATED" if can_create_wo else "HUMAN_REVIEW_REQUIRED"
-    if state.get("officer_review_recommended") and can_create_wo:
-        final_status = "ROUTED_OFFICER_REVIEW_RECOMMENDED"
-
-    work_order_id: str | None = None
-    if can_create_wo:
-        cat_id = state.get("category_id")
-        cat = db_session.get(CategoryMaster, cat_id) if cat_id else None
-        work_order_id, aud_id = issue_simulated_work_order(
-            db_session,
-            grievance_id=grievance_id,
-            department_id=str(state["department_id"]),
-            subcategory=state.get("subcategory"),
-            location=state.get("location"),
-            category=cat,
-            actor_type="AI_SYSTEM_DEMO",
-            actor_name="controlled-action-node",
-            created_by="AI_SYSTEM_DEMO",
-            model_name=state.get("model_name"),
-            confidence=state.get("confidence"),
-            policy_result=state.get("policy_decision"),
-            sensitive=bool(state.get("sensitive", False)),
-            identity_hiding=bool(state.get("identity_hiding", False)),
-        )
-        if aud_id:
-            audit_ids.append(aud_id)
 
     trace = TraceSession.load_or_create(
         grievance_id=grievance_id,
@@ -130,29 +109,29 @@ def action_node(
     )
     trace.record_span(
         "tool_authorization",
-        latency_ms=0.3,
+        latency_ms=timer.elapsed_ms(),
         attributes={
             "tool_name": "create_mock_work_order",
             "authorized": can_create_wo,
             "policy_decision": state.get("policy_decision"),
         },
     )
-    trace.record_span(
-        "mock_work_order",
-        latency_ms=timer.elapsed_ms(),
-        attributes={
-            "work_order_created": can_create_wo,
-            "work_order_id": work_order_id,
-            "is_simulated": True,
-            "external_contact_called": False,
-        },
-    )
+    if not can_create_wo:
+        trace.record_span(
+            "mock_work_order",
+            latency_ms=0.1,
+            attributes={
+                "work_order_created": False,
+                "blocked": True,
+                "is_simulated": True,
+                "external_contact_called": False,
+            },
+        )
     return {
         **state,
         "work_order_created": can_create_wo,
-        "work_order_id": work_order_id,
+        "work_order_id": None,
         "status": final_status,
-        "audit_event_ids": audit_ids,
     }
 
 
@@ -270,7 +249,8 @@ def persist_and_finalize_node(
     session: Session | None = None,
     settings: Settings | None = None,
 ) -> GrievanceState:
-    """Node 9: Single converging finalizer persisting record, review queue, SLA, RAG & trace."""
+    """Node 9: Atomic unit-of-work finalizer flushing Grievance first, then dependents."""
+    timer = SpanTimer()
     db_session, cfg = resolve_node_runtime(config, session=session, settings=settings)
     grievance_id = state["grievance_id"]
     final_status = state.get("status", "HUMAN_REVIEW_REQUIRED")
@@ -279,7 +259,65 @@ def persist_and_finalize_node(
         state.get("submission_date") or datetime.now(UTC).isoformat()
     )
 
+    # 1. Flush parent Grievance row first so all FK-constrained children succeed atomically
     row = _persist_grievance_record(db_session, state, status=final_status)
+
+    # 2. Persist buffered AuditLog events and SimulatedNotifications
+    for ev in state.get("pending_audit_events", []):
+        aud_id = _record_audit(
+            db_session,
+            grievance_id=grievance_id,
+            actor_type=str(ev["actor_type"]),
+            actor_name=str(ev["actor_name"]),
+            action=str(ev["action"]),
+            output_summary=str(ev["output_summary"]),
+            model_name=ev.get("model_name"),
+            confidence=ev.get("confidence"),
+            policy_result=ev.get("policy_result"),
+            tool_name=ev.get("tool_name"),
+            tool_result=ev.get("tool_result"),
+        )
+        audit_ids.append(aud_id)
+
+    for notif in state.get("pending_notifications", []):
+        dept_id = notif.get("department_id")
+        dept_obj = db_session.get(DepartmentDirectory, dept_id) if dept_id else None
+        record_simulated_notification(
+            db_session,
+            grievance_id=grievance_id,
+            department=dept_obj,
+            message_summary=str(notif["message_summary"]),
+        )
+
+    cat = (
+        db_session.get(CategoryMaster, state["category_id"])
+        if state.get("category_id")
+        else None
+    )
+
+    # 3. Create simulated WorkOrder only when authorized on HIGH-confidence routine path
+    work_order_id = state.get("work_order_id")
+    if bool(state.get("work_order_created", False)) and state.get("department_id"):
+        work_order_id, wo_aud_id = issue_simulated_work_order(
+            db_session,
+            grievance_id=grievance_id,
+            department_id=str(state["department_id"]),
+            subcategory=state.get("subcategory"),
+            location=state.get("location"),
+            category=cat,
+            actor_type="AI_SYSTEM_DEMO",
+            actor_name="controlled-action-node",
+            created_by="AI_SYSTEM_DEMO",
+            model_name=state.get("model_name"),
+            confidence=state.get("confidence"),
+            policy_result=state.get("policy_decision"),
+            sensitive=bool(state.get("sensitive", False)),
+            identity_hiding=bool(state.get("identity_hiding", False)),
+        )
+        if wo_aud_id:
+            audit_ids.append(wo_aud_id)
+
+    # 4. Persist duplicates, SLA prediction, review queue item, and live RAG embedding
     _persist_duplicates_and_alerts(db_session, state, audit_ids)
 
     if state.get("sla_days") and state.get("due_date"):
@@ -321,11 +359,6 @@ def persist_and_finalize_node(
                 )
             )
 
-    cat = (
-        db_session.get(CategoryMaster, state["category_id"])
-        if state.get("category_id")
-        else None
-    )
     index_live_grievance_embedding(
         db_session,
         grievance_id=grievance_id,
@@ -351,6 +384,17 @@ def persist_and_finalize_node(
         trace_id=state.get("trace_id"),
         settings=cfg,
     )
+    if bool(state.get("work_order_created", False)):
+        trace.record_span(
+            "mock_work_order",
+            latency_ms=timer.elapsed_ms(),
+            attributes={
+                "work_order_created": True,
+                "work_order_id": work_order_id,
+                "is_simulated": True,
+                "external_contact_called": False,
+            },
+        )
     trace.record_span(
         "final_status",
         latency_ms=0.2,
@@ -363,7 +407,13 @@ def persist_and_finalize_node(
         },
     )
     trace.finish()
-    return {**state, "audit_event_ids": audit_ids}
+    return {
+        **state,
+        "work_order_id": work_order_id,
+        "audit_event_ids": audit_ids,
+        "pending_audit_events": [],
+        "pending_notifications": [],
+    }
 
 
 def serialize_state_for_checkpoint(state: GrievanceState) -> dict[str, Any]:

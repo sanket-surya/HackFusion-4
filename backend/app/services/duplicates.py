@@ -162,11 +162,32 @@ def detect_duplicate_candidates(
         dup_score = round(0.60 * text_sim + 0.25 * loc_sim + 0.15 * time_prox, 4)
         alert_level = classify_duplicate_score(dup_score)
         if alert_level != "NONE" or dup_score >= 0.55:
+            status_norm = (cand.status or "").strip()
+            is_closed_hist = cand.source_type == "history" and status_norm.lower() in {
+                "closed",
+                "resolved",
+            }
+            if is_closed_hist:
+                match_note = (
+                    f"Closed historical pattern ({status_norm}); "
+                    "preserved both grievance IDs; no silent merge."
+                )
+            elif cand.source_type == "history":
+                match_note = (
+                    f"Open historical pattern ({status_norm or 'ACTIVE'}); "
+                    "preserved both grievance IDs; no silent merge."
+                )
+            else:
+                match_note = (
+                    f"Active live duplicate candidate ({status_norm or 'ACTIVE'}); "
+                    "preserved both grievance IDs; no silent merge."
+                )
             matches.append(
                 {
                     "new_grievance_id": new_grievance_id,
                     "related_grievance_id": cand.grievance_id,
                     "related_source_type": cand.source_type,
+                    "related_status": cand.status,
                     "duplicate_score": dup_score,
                     "text_similarity": text_sim,
                     "location_similarity": loc_sim,
@@ -175,7 +196,7 @@ def detect_duplicate_candidates(
                     "review_status": (
                         "PENDING_REVIEW" if alert_level != "NONE" else "INFORMATIONAL"
                     ),
-                    "note": "Preserved both grievance IDs; no silent merge.",
+                    "note": match_note,
                 }
             )
 

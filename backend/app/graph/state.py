@@ -58,5 +58,17 @@ class GrievanceState(TypedDict, total=False):
     token_usage: dict[str, int]
     officer_review_recommended: bool
     blocking_flags: list[str]
+    ml_sensitive_flagged: bool
     work_order_id: str | None
     confidence_override: Any
+
+    # Voice intake fields
+    audio_base64: str | None
+    audio_filename: str | None
+    mime_type: str | None
+    transcript_override: str | None
+    transcription_mode: str | None
+
+    # Atomic unit-of-work pending persistence buffers
+    pending_audit_events: list[dict[str, Any]]
+    pending_notifications: list[dict[str, Any]]

@@ -36,6 +36,10 @@ from backend.app.security.auth import (
 )
 from backend.app.services.audit import append_audit_event
 from backend.app.services.cache import get_cache
+from backend.app.services.grievance_lifecycle import (
+    ALLOWED_STATUS_VALUES,
+    find_pending_review_item,
+)
 from backend.app.services.grievance_presenter import (
     build_grievance_out,
     build_grievance_out_batch,
@@ -44,22 +48,6 @@ from backend.app.services.rag import retrieve_supporting_cases
 from backend.app.services.sla import compute_category_sla
 
 router = APIRouter(prefix="/api/grievances", tags=["grievances"])
-
-ALLOWED_STATUS_VALUES = {
-    "DRAFT",
-    "AWAITING_CONFIRMATION",
-    "CONFIRMED",
-    "HUMAN_REVIEW_REQUIRED",
-    "SIMULATED_WORK_ORDER_CREATED",
-    "ROUTED_OFFICER_REVIEW_RECOMMENDED",
-    "IN_PROGRESS",
-    "CLARIFICATION_REQUESTED",
-    "ESCALATED_TO_SENIOR_OFFICER",
-    "OFFICER_APPROVED",
-    "OFFICER_OVERRIDDEN",
-    "RESOLVED",
-    "CLOSED",
-}
 
 
 @router.get("", response_model=list[GrievanceOut])
@@ -263,13 +251,23 @@ def update_grievance_status(
 
     # All non-dispute lifecycle transitions require an authorised officer
     require_officer(actor)
-    if requested_status in {"RESOLVED", "CLOSED"} and not (
-        payload.note.strip() or (payload.review_decision or "").strip()
-    ):
-        raise HTTPException(
-            status_code=400,
-            detail="Closing or resolving a grievance requires a concise officer audit note.",
-        )
+    if requested_status in {"RESOLVED", "CLOSED"}:
+        if not (payload.note.strip() or (payload.review_decision or "").strip()):
+            raise HTTPException(
+                status_code=400,
+                detail="Closing or resolving a grievance requires a concise officer audit note.",
+            )
+        if row.sensitive or row.human_review_required:
+            pending_review = find_pending_review_item(db, row.grievance_id)
+            if pending_review is not None:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"Cannot transition grievance {row.grievance_id} to {requested_status} "
+                        f"while human review item {pending_review.id} is PENDING; "
+                        f"resolve via POST /api/review-queue/{pending_review.id}/action."
+                    ),
+                )
 
     row.status = requested_status
     if payload.disputed is not None:
@@ -321,6 +319,7 @@ def get_grievance_duplicates(
             new_grievance_id=d.new_grievance_id,
             related_grievance_id=d.related_grievance_id,
             related_source_type=d.related_source_type,
+            related_status=getattr(d, "related_status", None),
             duplicate_score=d.duplicate_score,
             text_similarity=d.text_similarity,
             location_similarity=d.location_similarity,

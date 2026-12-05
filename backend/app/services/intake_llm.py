@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import logging
 import re
 from dataclasses import dataclass
+from typing import Any
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -19,6 +21,7 @@ from backend.app.config import Settings, get_settings
 from backend.app.db.models import CategoryMaster, GrievanceHistory
 from backend.app.policy.confidence import evaluate_confidence
 from backend.app.schemas.intake import IntakeExtractionOutput
+from backend.app.services.cache import get_cache
 from backend.app.services.circuit_breaker import get_circuit_breaker
 from backend.app.services.embeddings import compute_embedding, cosine_similarity
 
@@ -204,18 +207,84 @@ def detect_language(text: str, requested: str = "en") -> str:
     return requested or "en"
 
 
-def _known_locations(session: Session) -> dict[str, str]:
-    """Map lowercased locality -> taluka from seeded grievance_history."""
-    rows = session.execute(
-        select(
-            GrievanceHistory.broad_location_locality, GrievanceHistory.broad_location_taluka
-        ).distinct()
-    ).all()
-    mapping: dict[str, str] = {}
-    for locality, taluka in rows:
-        mapping[str(locality).strip().lower()] = str(taluka).strip()
-        mapping[str(taluka).strip().lower()] = str(taluka).strip()
-    return mapping
+def _db_cache_key(session: Session) -> str:
+    """Derive a collision-free cache key per SQLAlchemy database URL."""
+    bind = session.get_bind()
+    raw_url = str(bind.url) if bind is not None else "default"
+    return hashlib.sha256(raw_url.encode("utf-8")).hexdigest()[:16]
+
+
+def _get_category_catalog(
+    session: Session, *, settings: Settings | None = None
+) -> list[dict[str, Any]]:
+    """Load category_master rows for prompt & fallback classification (5-min TTL cache)."""
+    cfg = settings or get_settings()
+    db_key = _db_cache_key(session)
+    cache_key = f"intake:categories:{db_key}"
+
+    def _compute() -> list[dict[str, Any]]:
+        categories = list(
+            session.scalars(select(CategoryMaster).order_by(CategoryMaster.category_id)).all()
+        )
+        return [
+            {
+                "category_id": c.category_id,
+                "category": c.category,
+                "subcategory": c.subcategory,
+                "default_priority": c.default_priority,
+                "responsible_department": c.responsible_department,
+                "sensitive": bool(c.sensitive),
+                "identity_hiding": bool(c.identity_hiding),
+            }
+            for c in categories
+        ]
+
+    cached: list[dict[str, Any]] = get_cache().get_or_compute(
+        cache_key, ttl_seconds=300, compute=_compute, settings=cfg
+    )
+    if not cached:
+        fresh = _compute()
+        if fresh:
+            get_cache().invalidate_prefix(cache_key, settings=cfg)
+            return list(
+                get_cache().get_or_compute(
+                    cache_key, ttl_seconds=300, compute=lambda: fresh, settings=cfg
+                )
+            )
+    return list(cached)
+
+
+def _known_locations(session: Session, *, settings: Settings | None = None) -> dict[str, str]:
+    """Map lowercased locality -> taluka from seeded grievance_history (5-min TTL cache)."""
+    cfg = settings or get_settings()
+    db_key = _db_cache_key(session)
+    cache_key = f"intake:locations:{db_key}"
+
+    def _compute() -> dict[str, str]:
+        rows = session.execute(
+            select(
+                GrievanceHistory.broad_location_locality, GrievanceHistory.broad_location_taluka
+            ).distinct()
+        ).all()
+        mapping: dict[str, str] = {}
+        for locality, taluka in rows:
+            mapping[str(locality).strip().lower()] = str(taluka).strip()
+            mapping[str(taluka).strip().lower()] = str(taluka).strip()
+        return mapping
+
+    cached: dict[str, str] = get_cache().get_or_compute(
+        cache_key, ttl_seconds=300, compute=_compute, settings=cfg
+    )
+    if not cached:
+        fresh = _compute()
+        if fresh:
+            get_cache().invalidate_prefix(cache_key, settings=cfg)
+            return dict(
+                get_cache().get_or_compute(
+                    cache_key, ttl_seconds=300, compute=lambda: fresh, settings=cfg
+                )
+            )
+    return dict(cached)
 
 
 def _extract_location(
@@ -325,11 +394,12 @@ def _fallback_extract(
     location_hint: str | None,
     taluka_hint: str | None,
     locality_hint: str | None,
+    settings: Settings | None = None,
 ) -> tuple[IntakeExtractionOutput, IntakeMetadata]:
     """Deterministic local structured extractor constrained to DB category_master."""
-    stmt = select(CategoryMaster).order_by(CategoryMaster.category_id)
-    categories = list(session.scalars(stmt).all())
-    location_map = _known_locations(session)
+    cfg = settings or get_settings()
+    categories = _get_category_catalog(session, settings=cfg)
+    location_map = _known_locations(session, settings=cfg)
     match_text = classification_text or complaint_text
     taluka, locality, location = _extract_location(
         match_text, location_map, location_hint, taluka_hint, locality_hint
@@ -338,23 +408,24 @@ def _fallback_extract(
     lowered = match_text.lower()
     query_vec = compute_embedding(match_text)
 
-    scored: list[tuple[float, CategoryMaster, int]] = []
+    scored: list[tuple[float, dict[str, Any], int]] = []
     for cat in categories:
-        cat_text = f"{cat.category} {cat.subcategory} {cat.responsible_department}"
+        cat_id = str(cat["category_id"])
+        cat_text = f"{cat['category']} {cat['subcategory']} {cat['responsible_department']}"
         sim = cosine_similarity(query_vec, compute_embedding(cat_text))
         hits = 0
-        for cue in KEYWORD_HINTS.get(cat.category_id, []):
+        for cue in KEYWORD_HINTS.get(cat_id, []):
             if cue in lowered:
                 hits += 1
         # Boost keyword cues strongly while keeping scores inside [0.0, 0.96]
         score = sim * 0.55 + min(hits, 2) * 0.28
         # Specific disambiguation: "drainage ... happened again" should still match C008 cleanly
         # unless the text explicitly says "repeatedly without a lasting fix" / "wrong department".
-        if cat.category_id == "C008" and any(k in lowered for k in ("drain", "गटार", "नाली")):
+        if cat_id == "C008" and any(k in lowered for k in ("drain", "गटार", "नाली")):
             score += 0.25
-        if cat.category_id == "C001" and any(k in lowered for k in ("pothole", "खड्डा", "गड्ढा")):
+        if cat_id == "C001" and any(k in lowered for k in ("pothole", "खड्डा", "गड्ढा")):
             score += 0.25
-        if cat.category_id == "C017" and any(
+        if cat_id == "C017" and any(
             k in lowered for k in ("women", "harassment", "महिला")
         ):
             score += 0.30
@@ -364,12 +435,13 @@ def _fallback_extract(
     best_score, best_cat, best_hits = scored[0]
     second_score = scored[1][0] if len(scored) > 1 else 0.0
     margin = max(0.0, best_score - second_score)
+    best_sensitive = bool(best_cat["sensitive"]) or bool(best_cat["identity_hiding"])
 
     missing: list[str] = []
     if len(complaint_text.strip()) < 15:
         missing.append("detailed complaint description")
     if not location:
-        if best_cat.sensitive or best_cat.identity_hiding:
+        if best_sensitive:
             missing.append("preferred safe callback channel or broad area (optional)")
         else:
             missing.append("location (taluka or locality)")
@@ -377,13 +449,13 @@ def _fallback_extract(
     # Calibrated confidence score
     if best_hits == 0 and best_score < 0.22:
         raw_conf = 0.52
-    elif not location and not (best_cat.sensitive or best_cat.identity_hiding):
+    elif not location and not best_sensitive:
         raw_conf = min(0.79, 0.68 + margin * 0.5)
     else:
         raw_conf = min(0.95, 0.78 + min(best_hits, 2) * 0.06 + min(margin, 0.2) * 0.35)
 
     # Ensure well-formed routine/sensitive/duplicate phrases stay decisively HIGH (>=0.88)
-    if best_hits >= 1 and (location or best_cat.sensitive or best_cat.identity_hiding):
+    if best_hits >= 1 and (location or best_sensitive):
         raw_conf = max(raw_conf, 0.89)
 
     confidence, _ = evaluate_confidence(raw_conf)
@@ -392,20 +464,20 @@ def _fallback_extract(
         clean_desc = clean_desc[:217] + "..."
 
     rationale = (
-        f"Matched DB category {best_cat.category_id} ({best_cat.subcategory}) via local "
+        f"Matched DB category {best_cat['category_id']} ({best_cat['subcategory']}) via local "
         f"structured classifier; location={'found' if location else 'missing'}."
     )
     sentiment, affected_scope = _detect_sentiment_and_scope(
-        complaint_text, sensitive=bool(best_cat.sensitive or best_cat.identity_hiding)
+        complaint_text, sensitive=best_sensitive
     )
     output = IntakeExtractionOutput(
         description=clean_desc,
-        category_id=best_cat.category_id,
-        subcategory=best_cat.subcategory,
+        category_id=str(best_cat["category_id"]),
+        subcategory=str(best_cat["subcategory"]),
         taluka=taluka,
         locality=locality,
         location=location,
-        urgency=best_cat.default_priority,  # type: ignore[arg-type]
+        urgency=str(best_cat["default_priority"]),  # type: ignore[arg-type]
         sentiment=sentiment,  # type: ignore[arg-type]
         affected_scope=affected_scope,  # type: ignore[arg-type]
         missing_information=missing,
@@ -441,12 +513,10 @@ def run_structured_intake(
     classification_text = _transliterate_to_english(complaint_text, language)
 
     if mode in {"gemini", "openai"}:
-        categories = list(
-            session.scalars(select(CategoryMaster).order_by(CategoryMaster.category_id)).all()
-        )
+        categories = _get_category_catalog(session, settings=cfg)
         cat_catalog = "\n".join(
-            f"- {c.category_id}: {c.category} / {c.subcategory} "
-            f"(default_priority={c.default_priority})"
+            f"- {c['category_id']}: {c['category']} / {c['subcategory']} "
+            f"(default_priority={c['default_priority']})"
             for c in categories
         )
         base_prompt = _get_intake_prompt(cfg)
@@ -462,8 +532,8 @@ def run_structured_intake(
             f"Complaint: {complaint_text}{hint_line}"
         )
         providers = _build_provider_chain(cfg, mode)
-        location_map = _known_locations(session)
-        valid_ids = {c.category_id for c in categories}
+        location_map = _known_locations(session, settings=cfg)
+        valid_ids = {str(c["category_id"]) for c in categories}
 
         for provider_mode, provider_model in providers:
             breaker = get_circuit_breaker(provider_mode)
@@ -510,8 +580,21 @@ def run_structured_intake(
                     raise RuntimeError(f"{p_mode} returned invalid structured payload.")
 
                 if parsed.category_id not in valid_ids:
-                    parsed.category_id = None
-                    parsed.confidence = min(float(parsed.confidence or 0.5), 0.55)
+                    logger.warning(
+                        "LLM provider %s returned unknown category_id=%r; "
+                        "falling back to deterministic extractor.",
+                        p_mode,
+                        parsed.category_id,
+                    )
+                    return _fallback_extract(
+                        session,
+                        complaint_text=complaint_text,
+                        classification_text=classification_text,
+                        location_hint=location_hint,
+                        taluka_hint=taluka_hint,
+                        locality_hint=locality_hint,
+                        settings=cfg,
+                    )
                 tal, loc, fmt = _extract_location(
                     classification_text,
                     location_map,
@@ -555,6 +638,7 @@ def run_structured_intake(
         location_hint=location_hint,
         taluka_hint=taluka_hint,
         locality_hint=locality_hint,
+        settings=cfg,
     )
 
 

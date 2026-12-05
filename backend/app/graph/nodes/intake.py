@@ -13,11 +13,11 @@ from backend.app.db.models import CategoryMaster, DepartmentDirectory
 from backend.app.graph.state import GrievanceState
 from backend.app.observability.langfuse_client import SpanTimer, TraceSession
 from backend.app.policy.confidence import evaluate_confidence
-from backend.app.services.audit import append_audit_event as _record_audit
 from backend.app.services.intake_llm import (
     detect_language,
     extract_location_components,
     run_structured_intake,
+    transcribe_voice_complaint,
 )
 
 
@@ -50,6 +50,52 @@ def _holistic_priority(default_priority: str, *, sentiment: str, affected_scope:
     if is_public_urgent:
         base = max(base, 2)
     return inv[base]
+
+
+def voice_transcribe_node(
+    state: GrievanceState,
+    config: RunnableConfig,
+    *,
+    session: Session | None = None,
+    settings: Settings | None = None,
+) -> GrievanceState:
+    """Node 0: Transcribe voice complaint inside LangGraph when audio/transcript is supplied."""
+    has_voice = bool(state.get("audio_base64") or state.get("transcript_override"))
+    if not has_voice or (state.get("original_text") or "").strip():
+        return state
+
+    timer = SpanTimer()
+    _, cfg = resolve_node_runtime(config, session=session, settings=settings)
+    transcribed_text, detected_lang, transcription_mode = transcribe_voice_complaint(
+        audio_base64=state.get("audio_base64"),
+        audio_filename=state.get("audio_filename") or "voice_note.wav",
+        mime_type=state.get("mime_type") or "audio/wav",
+        transcript_override=state.get("transcript_override"),
+        language=state.get("language") or "en",
+        settings=cfg,
+    )
+
+    trace = TraceSession.load_or_create(
+        grievance_id=state["grievance_id"],
+        trace_id=state.get("trace_id"),
+        settings=cfg,
+    )
+    trace.record_span(
+        "voice_transcription",
+        latency_ms=timer.elapsed_ms(),
+        attributes={
+            "transcription_mode": transcription_mode,
+            "language": detected_lang,
+            "audio_filename": state.get("audio_filename") or "voice_note.wav",
+        },
+    )
+    return {
+        **state,
+        "original_text": transcribed_text,
+        "language": detected_lang,
+        "transcription_mode": transcription_mode,
+        "audio_base64": None,
+    }
 
 
 def intake_node(
@@ -278,33 +324,60 @@ def citizen_confirmation_node(
     )
 
     timer = SpanTimer()
+    prev_description = (state.get("description") or "").strip()
     working_state = (
         _apply_citizen_resume_edits(db_session, state, resume_data)
         if isinstance(resume_data, dict)
         else dict(state)
     )
+
+    edited_desc = (
+        str(resume_data.get("description") or "").strip()
+        if isinstance(resume_data, dict)
+        else ""
+    )
+    has_explicit_category = bool(
+        isinstance(resume_data, dict) and resume_data.get("category_id")
+    )
+    if edited_desc and edited_desc != prev_description and not has_explicit_category:
+        re_input: GrievanceState = {**working_state, "original_text": edited_desc}
+        reextracted = intake_node(re_input, config, session=db_session, settings=cfg)
+        working_state = {
+            **reextracted,
+            "original_text": working_state["original_text"],
+            "description": edited_desc,
+        }
+        if isinstance(resume_data, dict):
+            if resume_data.get("location") is not None:
+                working_state["location"] = working_state.get("location")
+            if resume_data.get("taluka") is not None:
+                working_state["taluka"] = str(resume_data["taluka"])
+            if resume_data.get("locality") is not None:
+                working_state["locality"] = str(resume_data["locality"])
+            if resume_data.get("urgency"):
+                working_state["urgency"] = str(resume_data["urgency"])
+
     # Re-validate after citizen confirmation/edits so category & confidence stay synchronized
     working_state = structured_validation_node(
         working_state, config, session=db_session, settings=cfg
     )
 
     confirmed = bool(working_state.get("citizen_confirmed", False))
-    audit_ids = list(working_state.get("audit_event_ids", []))
+    pending_audits = list(working_state.get("pending_audit_events", []))
     if confirmed:
-        aud_id = _record_audit(
-            db_session,
-            grievance_id=working_state["grievance_id"],
-            actor_type="CITIZEN",
-            actor_name=working_state.get("citizen_id", "demo-citizen"),
-            action="CITIZEN_CONFIRMATION",
-            output_summary=(
-                f"Citizen confirmed draft under {working_state.get('category_id')} "
-                f"(confidence={working_state.get('confidence_level')})."
-            ),
-            confidence=working_state.get("confidence"),
-            policy_result="CONFIRMED_FOR_POLICY_CHECK",
+        pending_audits.append(
+            {
+                "actor_type": "CITIZEN",
+                "actor_name": working_state.get("citizen_id", "demo-citizen"),
+                "action": "CITIZEN_CONFIRMATION",
+                "output_summary": (
+                    f"Citizen confirmed draft under {working_state.get('category_id')} "
+                    f"(confidence={working_state.get('confidence_level')})."
+                ),
+                "confidence": working_state.get("confidence"),
+                "policy_result": "CONFIRMED_FOR_POLICY_CHECK",
+            }
         )
-        audit_ids.append(aud_id)
 
     trace = TraceSession.load_or_create(
         grievance_id=working_state["grievance_id"],
@@ -320,5 +393,5 @@ def citizen_confirmation_node(
     return {
         **working_state,
         "citizen_confirmed": confirmed,
-        "audit_event_ids": audit_ids,
+        "pending_audit_events": pending_audits,
     }

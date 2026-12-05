@@ -1,7 +1,8 @@
-"""Unified LangGraph StateGraph with SQL-backed interrupt()/Command(resume=...) HITL."""
+"""Unified LangGraph StateGraph with cached compilation & native interrupt()/Command HITL."""
 
 from __future__ import annotations
 
+import threading
 from datetime import UTC, datetime
 from functools import partial
 from typing import Any
@@ -9,7 +10,7 @@ from uuid import uuid4
 
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command
-from sqlalchemy import select
+from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 
 from backend.app.config import Settings, get_settings
@@ -26,29 +27,37 @@ from backend.app.graph.nodes import (
     policy_gate_node,
     retrieval_node,
     route_after_enrichment,
+    route_after_policy,
+    route_after_retrieval,
     routing_node,
     sla_prediction_node,
     structured_validation_node,
+    voice_transcribe_node,
 )
 from backend.app.graph.state import GrievanceState
 from backend.app.observability.langfuse_client import TraceSession
 from backend.app.policy.confidence import confidence_explanation
 from backend.app.schemas.grievance import GrievanceSubmitRequest
-from backend.app.schemas.intake import IntakeDraftRequest, IntakeDraftResponse
+from backend.app.schemas.intake import (
+    IntakeDraftRequest,
+    IntakeDraftResponse,
+    VoiceIntakeRequest,
+    VoiceIntakeResponse,
+)
+
+_COMPILED_GRAPH_CACHE: dict[str, Any] = {}
+_GRAPH_CACHE_LOCK = threading.Lock()
 
 
-def build_grievance_graph(
+def _compile_grievance_graph(
+    *,
     session: Session | None = None,
     settings: Settings | None = None,
-    *,
-    checkpointer: SqlAlchemyCheckpointSaver | None = None,
+    checkpointer: SqlAlchemyCheckpointSaver,
 ) -> Any:
-    """Compile the single unified LangGraph workflow with native interrupt() pause/resume."""
-    saver = checkpointer or SqlAlchemyCheckpointSaver(
-        session if session is not None else get_engine(settings)
-    )
     builder = StateGraph(GrievanceState)
     node_specs = [
+        ("voice_transcribe_node", voice_transcribe_node),
         ("intake_node", intake_node),
         ("structured_validation_node", structured_validation_node),
         ("citizen_confirmation", citizen_confirmation_node),
@@ -69,12 +78,27 @@ def build_grievance_graph(
         )
         builder.add_node(node_name, bound)
 
-    builder.add_edge(START, "intake_node")
+    builder.add_edge(START, "voice_transcribe_node")
+    builder.add_edge("voice_transcribe_node", "intake_node")
     builder.add_edge("intake_node", "structured_validation_node")
     builder.add_edge("structured_validation_node", "citizen_confirmation")
     builder.add_edge("citizen_confirmation", "policy_gate_node")
-    builder.add_edge("policy_gate_node", "retrieval_node")
-    builder.add_edge("retrieval_node", "duplicate_detection_node")
+    builder.add_conditional_edges(
+        "policy_gate_node",
+        route_after_policy,
+        {
+            "human_review_node": "human_review_node",
+            "retrieval_node": "retrieval_node",
+        },
+    )
+    builder.add_conditional_edges(
+        "retrieval_node",
+        route_after_retrieval,
+        {
+            "sla_prediction_node": "sla_prediction_node",
+            "duplicate_detection_node": "duplicate_detection_node",
+        },
+    )
     builder.add_edge("duplicate_detection_node", "sla_prediction_node")
     builder.add_conditional_edges(
         "sla_prediction_node",
@@ -88,7 +112,39 @@ def build_grievance_graph(
     builder.add_edge("human_review_node", "persist_and_finalize_node")
     builder.add_edge("action_node", "persist_and_finalize_node")
     builder.add_edge("persist_and_finalize_node", END)
-    return builder.compile(checkpointer=saver)
+    return builder.compile(checkpointer=checkpointer)
+
+
+def _get_cached_graph(bind: Engine) -> Any:
+    """Return process-cached compiled StateGraph keyed by DB URL (no bound session)."""
+    cache_key = str(bind.url)
+    with _GRAPH_CACHE_LOCK:
+        cached = _COMPILED_GRAPH_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        saver = SqlAlchemyCheckpointSaver(bind)
+        compiled = _compile_grievance_graph(checkpointer=saver)
+        _COMPILED_GRAPH_CACHE[cache_key] = compiled
+        return compiled
+
+
+def build_grievance_graph(
+    session: Session | None = None,
+    settings: Settings | None = None,
+    *,
+    checkpointer: SqlAlchemyCheckpointSaver | None = None,
+) -> Any:
+    """Compile or return cached LangGraph workflow with native interrupt() pause/resume."""
+    if session is None and settings is None and checkpointer is None:
+        return _get_cached_graph(get_engine(get_settings()))
+    saver = checkpointer or SqlAlchemyCheckpointSaver(
+        session if session is not None else get_engine(settings)
+    )
+    return _compile_grievance_graph(
+        session=session,
+        settings=settings,
+        checkpointer=saver,
+    )
 
 
 def _grievance_row_to_state(session: Session, row: Grievance) -> GrievanceState:
@@ -133,64 +189,19 @@ def _grievance_row_to_state(session: Session, row: Grievance) -> GrievanceState:
         "errors": [],
         "possible_duplicates": [],
         "duplicate_score": 0.0,
+        "pending_audit_events": [],
+        "pending_notifications": [],
     }
 
 
-def run_intake_draft_workflow(
+def _build_draft_response(
     session: Session,
-    request: IntakeDraftRequest,
     *,
-    settings: Settings | None = None,
+    thread_id: str,
+    grievance_id: str,
+    out_state: GrievanceState,
+    fallback_description: str,
 ) -> IntakeDraftResponse:
-    """Execute Stage 1 intake + validation and pause via interrupt() for citizen confirmation."""
-    cfg = settings or get_settings()
-    thread_id = f"thr-{uuid4().hex[:12]}"
-    grievance_id = f"GRV-LIVE-{uuid4().hex[:8].upper()}"
-
-    initial_state: GrievanceState = {
-        "thread_id": thread_id,
-        "grievance_id": grievance_id,
-        "citizen_id": request.citizen_id,
-        "original_text": request.complaint_text,
-        "language": request.language,
-        "location": request.location_hint,
-        "taluka": request.taluka_hint,
-        "locality": request.locality_hint,
-        "citizen_confirmed": False,
-        "disputed": False,
-        "submission_date": datetime.now(UTC).isoformat(),
-        "audit_event_ids": [],
-        "errors": [],
-        "retrieved_cases": [],
-        "possible_duplicates": [],
-        "duplicate_score": 0.0,
-    }
-
-    trace_session = TraceSession.load_or_create(
-        grievance_id=grievance_id,
-        settings=cfg,
-    )
-    initial_state["trace_id"] = trace_session.trace_id
-    callbacks = trace_session.langchain_callbacks()
-
-    graph = build_grievance_graph(session, cfg)
-    config: dict[str, Any] = {
-        "configurable": {
-            "thread_id": thread_id,
-            "db_session": session,
-            "settings": cfg,
-        },
-        "run_name": "grievance_intake_draft",
-    }
-    if callbacks:
-        config["callbacks"] = callbacks
-
-    graph.invoke(initial_state, config=config)
-    session.commit()
-
-    snap = graph.get_state(config)
-    out_state: GrievanceState = dict(snap.values)  # type: ignore[assignment]
-
     cat = (
         session.get(CategoryMaster, out_state["category_id"])
         if out_state.get("category_id")
@@ -224,7 +235,7 @@ def run_intake_draft_workflow(
         grievance_id=grievance_id,
         original_text=out_state["original_text"],
         language=out_state.get("language", "en"),
-        description=out_state.get("description", request.complaint_text),
+        description=out_state.get("description", fallback_description),
         category_id=cat.category_id if cat else None,
         category=cat.category if cat else None,
         subcategory=cat.subcategory if cat else None,
@@ -251,6 +262,151 @@ def run_intake_draft_workflow(
     )
 
 
+def _invoke_draft_graph(
+    session: Session,
+    *,
+    initial_state: GrievanceState,
+    thread_id: str,
+    grievance_id: str,
+    cfg: Settings,
+    run_name: str,
+) -> GrievanceState:
+    trace_session = TraceSession.load_or_create(
+        grievance_id=grievance_id,
+        settings=cfg,
+    )
+    initial_state["trace_id"] = trace_session.trace_id
+    callbacks = trace_session.langchain_callbacks()
+
+    bind = session.get_bind()
+    assert isinstance(bind, Engine)
+    graph = _get_cached_graph(bind)
+    config: dict[str, Any] = {
+        "configurable": {
+            "thread_id": thread_id,
+            "db_session": session,
+            "settings": cfg,
+        },
+        "run_name": run_name,
+    }
+    if callbacks:
+        config["callbacks"] = callbacks
+
+    graph.invoke(initial_state, config=config)
+    session.commit()
+
+    snap = graph.get_state(config)
+    return dict(snap.values)  # type: ignore[return-value]
+
+
+def run_intake_draft_workflow(
+    session: Session,
+    request: IntakeDraftRequest,
+    *,
+    settings: Settings | None = None,
+) -> IntakeDraftResponse:
+    """Execute Stage 1 intake + validation and pause via interrupt() for citizen confirmation."""
+    cfg = settings or get_settings()
+    thread_id = f"thr-{uuid4().hex[:12]}"
+    grievance_id = f"GRV-LIVE-{uuid4().hex[:8].upper()}"
+
+    initial_state: GrievanceState = {
+        "thread_id": thread_id,
+        "grievance_id": grievance_id,
+        "citizen_id": request.citizen_id,
+        "original_text": request.complaint_text,
+        "language": request.language,
+        "location": request.location_hint,
+        "taluka": request.taluka_hint,
+        "locality": request.locality_hint,
+        "citizen_confirmed": False,
+        "disputed": False,
+        "submission_date": datetime.now(UTC).isoformat(),
+        "audit_event_ids": [],
+        "errors": [],
+        "retrieved_cases": [],
+        "possible_duplicates": [],
+        "duplicate_score": 0.0,
+        "pending_audit_events": [],
+        "pending_notifications": [],
+    }
+
+    out_state = _invoke_draft_graph(
+        session,
+        initial_state=initial_state,
+        thread_id=thread_id,
+        grievance_id=grievance_id,
+        cfg=cfg,
+        run_name="grievance_intake_draft",
+    )
+    return _build_draft_response(
+        session,
+        thread_id=thread_id,
+        grievance_id=grievance_id,
+        out_state=out_state,
+        fallback_description=request.complaint_text,
+    )
+
+
+def run_voice_intake_draft_workflow(
+    session: Session,
+    request: VoiceIntakeRequest,
+    *,
+    settings: Settings | None = None,
+) -> VoiceIntakeResponse:
+    """Transcribe voice audio inside LangGraph, run intake + validation, and pause."""
+    cfg = settings or get_settings()
+    thread_id = f"thr-{uuid4().hex[:12]}"
+    grievance_id = f"GRV-LIVE-{uuid4().hex[:8].upper()}"
+
+    initial_state: GrievanceState = {
+        "thread_id": thread_id,
+        "grievance_id": grievance_id,
+        "citizen_id": request.citizen_id,
+        "original_text": "",
+        "language": request.language,
+        "location": request.location_hint,
+        "taluka": request.taluka_hint,
+        "locality": request.locality_hint,
+        "audio_base64": request.audio_base64,
+        "audio_filename": request.audio_filename,
+        "mime_type": request.mime_type,
+        "transcript_override": request.transcript_override,
+        "citizen_confirmed": False,
+        "disputed": False,
+        "submission_date": datetime.now(UTC).isoformat(),
+        "audit_event_ids": [],
+        "errors": [],
+        "retrieved_cases": [],
+        "possible_duplicates": [],
+        "duplicate_score": 0.0,
+        "pending_audit_events": [],
+        "pending_notifications": [],
+    }
+
+    out_state = _invoke_draft_graph(
+        session,
+        initial_state=initial_state,
+        thread_id=thread_id,
+        grievance_id=grievance_id,
+        cfg=cfg,
+        run_name="grievance_voice_intake_draft",
+    )
+    draft = _build_draft_response(
+        session,
+        thread_id=thread_id,
+        grievance_id=grievance_id,
+        out_state=out_state,
+        fallback_description=out_state.get("original_text", ""),
+    )
+    return VoiceIntakeResponse(
+        **draft.model_dump(),
+        transcribed_text=out_state["original_text"],
+        transcription_mode=str(out_state.get("transcription_mode") or "transcript_supplied"),
+        audio_filename=request.audio_filename,
+    )
+
+
 def resume_or_submit_grievance(
     session: Session,
     request: GrievanceSubmitRequest,
@@ -261,15 +417,17 @@ def resume_or_submit_grievance(
     cfg = settings or get_settings()
     thread_id = request.thread_id
 
-    saver = SqlAlchemyCheckpointSaver(session)
+    bind = session.get_bind()
+    assert isinstance(bind, Engine)
+    graph = _get_cached_graph(bind)
+
     if thread_id:
         existing_row = session.scalars(
             select(Grievance).where(Grievance.thread_id == thread_id)
         ).first()
         if existing_row is not None:
             # Idempotency guard: prevent duplicate work orders, SLAs, or alerts on retry
-            completed_graph = build_grievance_graph(session, cfg, checkpointer=saver)
-            prev_snap = completed_graph.get_state({"configurable": {"thread_id": thread_id}})
+            prev_snap = graph.get_state({"configurable": {"thread_id": thread_id}})
             if prev_snap and prev_snap.values and prev_snap.values.get("grievance_id"):
                 return dict(prev_snap.values)  # type: ignore[return-value]
             return _grievance_row_to_state(session, existing_row)
@@ -288,7 +446,6 @@ def resume_or_submit_grievance(
         draft_resp = run_intake_draft_workflow(session, draft_req, settings=cfg)
         thread_id = draft_resp.thread_id
 
-    graph = build_grievance_graph(session, cfg, checkpointer=saver)
     config: dict[str, Any] = {
         "configurable": {
             "thread_id": thread_id,

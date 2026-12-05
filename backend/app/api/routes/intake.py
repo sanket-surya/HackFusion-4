@@ -8,7 +8,11 @@ from sqlalchemy.orm import Session
 from backend.app.config import get_settings
 from backend.app.db.models import Grievance
 from backend.app.db.session import get_db
-from backend.app.graph.workflow import resume_or_submit_grievance, run_intake_draft_workflow
+from backend.app.graph.workflow import (
+    resume_or_submit_grievance,
+    run_intake_draft_workflow,
+    run_voice_intake_draft_workflow,
+)
 from backend.app.schemas.grievance import (
     CitizenStatusOut,
     GrievanceOut,
@@ -25,7 +29,6 @@ from backend.app.services.grievance_presenter import (
     build_citizen_status_out,
     build_grievance_out,
 )
-from backend.app.services.intake_llm import transcribe_voice_complaint
 
 router = APIRouter(prefix="/api", tags=["intake-and-grievances"])
 
@@ -44,31 +47,8 @@ def create_voice_intake_draft(
     payload: VoiceIntakeRequest,
     db: Session = Depends(get_db),
 ) -> VoiceIntakeResponse:
-    """Transcribe voice complaint (mock or Gemini audio) and create a structured draft."""
-    cfg = get_settings()
-    transcribed_text, detected_lang, transcription_mode = transcribe_voice_complaint(
-        audio_base64=payload.audio_base64,
-        audio_filename=payload.audio_filename,
-        mime_type=payload.mime_type,
-        transcript_override=payload.transcript_override,
-        language=payload.language,
-        settings=cfg,
-    )
-    draft_req = IntakeDraftRequest(
-        complaint_text=transcribed_text,
-        language=detected_lang,
-        location_hint=payload.location_hint,
-        taluka_hint=payload.taluka_hint,
-        locality_hint=payload.locality_hint,
-        citizen_id=payload.citizen_id,
-    )
-    draft = run_intake_draft_workflow(db, draft_req, settings=cfg)
-    return VoiceIntakeResponse(
-        **draft.model_dump(),
-        transcribed_text=transcribed_text,
-        transcription_mode=transcription_mode,
-        audio_filename=payload.audio_filename,
-    )
+    """Transcribe voice complaint inside LangGraph and create a structured draft."""
+    return run_voice_intake_draft_workflow(db, payload, settings=get_settings())
 
 
 @router.get("/intake/status/{grievance_id}", response_model=CitizenStatusOut)

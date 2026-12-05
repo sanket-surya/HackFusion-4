@@ -139,6 +139,7 @@ def assemble_grievance_out(
             new_grievance_id=d.new_grievance_id,
             related_grievance_id=d.related_grievance_id,
             related_source_type=d.related_source_type,
+            related_status=getattr(d, "related_status", None),
             duplicate_score=d.duplicate_score,
             text_similarity=d.text_similarity,
             location_similarity=d.location_similarity,
@@ -219,6 +220,7 @@ def assemble_grievance_out(
         duplicate_score=max_dup,
         work_orders=wo_outs,
         policy_receipt=receipt,
+        is_ai_recommendation=True,
     )
 
 

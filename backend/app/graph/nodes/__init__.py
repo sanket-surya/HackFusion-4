@@ -6,6 +6,7 @@ from backend.app.graph.nodes.enrichment import (
     duplicate_detection_node,
     retrieval_node,
     route_after_enrichment,
+    route_after_retrieval,
     sla_prediction_node,
 )
 from backend.app.graph.nodes.execution import (
@@ -20,10 +21,12 @@ from backend.app.graph.nodes.intake import (
     intake_node,
     resolve_node_runtime,
     structured_validation_node,
+    voice_transcribe_node,
 )
 from backend.app.graph.nodes.policy import (
     human_review_node,
     policy_gate_node,
+    route_after_policy,
 )
 
 __all__ = [
@@ -38,8 +41,11 @@ __all__ = [
     "resolve_node_runtime",
     "retrieval_node",
     "route_after_enrichment",
+    "route_after_policy",
+    "route_after_retrieval",
     "routing_node",
     "serialize_state_for_checkpoint",
     "sla_prediction_node",
     "structured_validation_node",
+    "voice_transcribe_node",
 ]
