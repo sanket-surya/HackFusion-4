@@ -35,6 +35,7 @@ from sklearn.pipeline import FeatureUnion, Pipeline
 from sklearn.svm import LinearSVC
 
 from backend.app.config import Settings, get_settings
+from backend.app.services.circuit_breaker import get_circuit_breaker
 from backend.app.services.embeddings import expand_and_normalize
 from backend.app.services.intake_llm import _transliterate_to_english, detect_language
 
@@ -334,9 +335,72 @@ def _load_bundle(resolved_path: str) -> dict[str, Any] | None:
     return dict(bundle)
 
 
+_SENSITIVE_ZS_LABEL = (
+    "sensitive personal safety, harassment, child protection, "
+    "electrical threat, or confidential medical concern"
+)
+_ROUTINE_ZS_LABEL = (
+    "routine civic infrastructure, water, sanitation, road, or administrative request"
+)
+
+
+@lru_cache(maxsize=256)
+def _cached_hf_transformer_score(
+    model_name: str,
+    token: str,
+    text: str,
+) -> float | None:
+    """Call HuggingFace router for zero-shot / sequence sensitive score inside circuit breaker."""
+    import httpx
+
+    url = f"https://router.huggingface.co/hf-inference/models/{model_name}"
+    headers = {"Authorization": f"Bearer {token}"}
+
+    def _call() -> float:
+        resp = httpx.post(
+            url,
+            headers=headers,
+            json={
+                "inputs": text[:1000],
+                "parameters": {
+                    "candidate_labels": [_SENSITIVE_ZS_LABEL, _ROUTINE_ZS_LABEL],
+                    "multi_label": False,
+                },
+            },
+            timeout=10.0,
+        )
+        resp.raise_for_status()
+        data: Any = resp.json()
+        # Zero-shot response format: {"labels": [...], "scores": [...]}
+        if isinstance(data, dict) and "labels" in data and "scores" in data:
+            for lbl, sc in zip(data["labels"], data["scores"], strict=False):
+                if lbl == _SENSITIVE_ZS_LABEL:
+                    return float(sc)
+        # Standard sequence classification format: [{"label": ..., "score": ...}] or nested
+        items = data[0] if isinstance(data, list) and data and isinstance(data[0], list) else data
+        if isinstance(items, list):
+            for entry in items:
+                if isinstance(entry, dict):
+                    lbl = str(entry.get("label", "")).lower()
+                    if any(k in lbl for k in ("sensitive", "label_1", "positive", "1")):
+                        return float(entry.get("score", 0.0))
+        raise ValueError(f"Unexpected HF transformer classification payload: {type(data).__name__}")
+
+    try:
+        return get_circuit_breaker("sensitive_transformer").call(_call, fallback=None)
+    except Exception as exc:
+        logger.warning(
+            "HF sensitive transformer (%s) failed, using NB baseline (%s)",
+            model_name,
+            exc,
+        )
+        return None
+
+
 def clear_sensitive_classifier_cache() -> None:
-    """Clear cached joblib classifier artifact (used after retraining or in tests)."""
+    """Clear cached joblib classifier artifact and HF score cache (used in tests)."""
     _load_bundle.cache_clear()
+    _cached_hf_transformer_score.cache_clear()
 
 
 def _resolve_artifact_path(settings: Settings | None = None) -> Path:
@@ -351,7 +415,7 @@ def predict_sensitivity(
     *,
     settings: Settings | None = None,
 ) -> SensitivePrediction:
-    """Score complaint text using the trained ML sensitive-case classifier."""
+    """Score complaint text using ComplementNB baseline + optional IndicBERT/XLM-R ensemble."""
     cfg = settings or get_settings()
     if not getattr(cfg, "sensitive_classifier_enabled", True):
         return SensitivePrediction(
@@ -376,7 +440,7 @@ def predict_sensitivity(
         )
 
     pipeline = bundle["pipeline"]
-    model_name = str(bundle.get("model_name", "unknown"))
+    nb_name = str(bundle.get("model_name", "complement_nb"))
     model_version = str(bundle.get("model_version", "1.0.0"))
     configured_thresh = getattr(cfg, "sensitive_classifier_threshold", None)
     threshold = float(
@@ -389,18 +453,33 @@ def predict_sensitivity(
             is_sensitive=False,
             probability=0.0,
             threshold=threshold,
-            model_name=model_name,
+            model_name=nb_name,
             model_version=model_version,
             model_loaded=True,
         )
 
-    prob = float(pipeline.predict_proba([prepared])[0, 1])
-    prob_rounded = round(max(0.0, min(1.0, prob)), 4)
+    nb_prob = float(pipeline.predict_proba([prepared])[0, 1])
+    final_prob = nb_prob
+    effective_name = nb_name
+
+    tf_enabled = bool(getattr(cfg, "sensitive_transformer_enabled", True))
+    hf_token = str(getattr(cfg, "hf_api_token", "") or "").strip()
+    tf_model = str(getattr(cfg, "sensitive_transformer_model", "") or "").strip()
+    if tf_enabled and hf_token and tf_model and text.strip():
+        tf_prob = _cached_hf_transformer_score(tf_model, hf_token, text.strip())
+        if tf_prob is not None:
+            w = float(getattr(cfg, "sensitive_transformer_weight", 0.50))
+            blended = w * tf_prob + (1.0 - w) * nb_prob
+            # Preserve NB high-recall baseline while catching cross-lingual transformer signals
+            final_prob = max(nb_prob, blended)
+            effective_name = f"{tf_model}+{nb_name}"
+
+    prob_rounded = round(max(0.0, min(1.0, final_prob)), 4)
     return SensitivePrediction(
-        is_sensitive=prob >= threshold,
+        is_sensitive=final_prob >= threshold,
         probability=prob_rounded,
         threshold=threshold,
-        model_name=model_name,
+        model_name=effective_name,
         model_version=model_version,
         model_loaded=True,
     )
@@ -423,10 +502,18 @@ def get_classifier_status(settings: Settings | None = None) -> dict[str, object]
 
     summary = bundle.get("metrics_summary", {})
     selected = summary.get("selected_metrics", {})
+    tf_active = bool(
+        getattr(cfg, "sensitive_transformer_enabled", True)
+        and str(getattr(cfg, "hf_api_token", "") or "").strip()
+        and str(getattr(cfg, "sensitive_transformer_model", "") or "").strip()
+    )
     return {
         "status": "ok",
         "model_loaded": True,
         "model_name": bundle.get("model_name"),
+        "transformer_ensemble": (
+            cfg.sensitive_transformer_model if tf_active else "offline_nb_only"
+        ),
         "model_version": bundle.get("model_version"),
         "threshold": (
             cfg.sensitive_classifier_threshold

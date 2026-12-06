@@ -38,10 +38,18 @@ class Settings(BaseSettings):
     jwt_audience: str = ""
 
     llm_provider: str = "auto"
+    qwen_api_key: str = ""
+    qwen_base_url: str = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+    qwen_model: str = "qwen-plus"
     google_api_key: str = ""
     gemini_model: str = "gemini-2.5-flash"
     openai_api_key: str = ""
     openai_model: str = "gpt-4o-mini"
+
+    voice_stt_provider: str = "auto"
+    sarvam_api_key: str = ""
+    sarvam_stt_model: str = "saaras:v4"
+    sarvam_api_url: str = "https://api.sarvam.ai/speech-to-text"
 
     redis_url: str = ""
 
@@ -58,7 +66,15 @@ class Settings(BaseSettings):
     sensitive_classifier_enabled: bool = True
     sensitive_classifier_threshold: float | None = Field(default=None, ge=0.05, le=0.95)
     sensitive_classifier_path: str = "backend/app/ml/artifacts/sensitive_classifier.joblib"
+    sensitive_transformer_enabled: bool = True
+    sensitive_transformer_model: str = "joeddav/xlm-roberta-large-xnli"
+    sensitive_transformer_weight: float = Field(default=0.50, ge=0.0, le=1.0)
 
+    embedding_provider: str = "auto"
+    embedding_model: str = "intfloat/multilingual-e5-small"
+    hf_api_token: str = ""
+    embedding_api_key: str = ""
+    embedding_api_base_url: str = ""
     embedding_dim: int = Field(default=384, ge=64, le=1536)
 
     @property
@@ -102,16 +118,46 @@ class Settings(BaseSettings):
         provider = self.llm_provider.strip().lower()
         if provider == "mock":
             return "mock_local_structured"
+        if provider == "qwen" and self.qwen_api_key.strip():
+            return "qwen"
         if provider == "gemini" and self.google_api_key.strip():
             return "gemini"
         if provider == "openai" and self.openai_api_key.strip():
             return "openai"
         if provider == "auto":
+            if self.qwen_api_key.strip():
+                return "qwen"
             if self.google_api_key.strip():
                 return "gemini"
             if self.openai_api_key.strip():
                 return "openai"
         return "mock_local_structured"
+
+    @property
+    def active_voice_mode(self) -> str:
+        provider = self.voice_stt_provider.strip().lower()
+        if provider == "mock":
+            return "mock_voice_transcriber"
+        if provider in {"auto", "sarvam"} and self.sarvam_api_key.strip():
+            return "sarvam_stt"
+        if provider in {"auto", "gemini"} and self.google_api_key.strip():
+            return "gemini_audio"
+        return "mock_voice_transcriber"
+
+    @property
+    def active_embedding_mode(self) -> str:
+        provider = self.embedding_provider.strip().lower()
+        if provider == "hash":
+            return "hash_fallback_384"
+        if provider in {"auto", "hf"} and self.hf_api_token.strip():
+            return "hf_inference"
+        if (
+            provider in {"auto", "openai_compatible"}
+            and self.embedding_api_key.strip()
+            and self.embedding_api_base_url.strip()
+        ):
+            return "openai_compatible_embeddings"
+        return "hash_fallback_384"
 
 
 @lru_cache

@@ -512,7 +512,7 @@ def run_structured_intake(
     language = detect_language(complaint_text, language)
     classification_text = _transliterate_to_english(complaint_text, language)
 
-    if mode in {"gemini", "openai"}:
+    if mode in {"qwen", "gemini", "openai"}:
         categories = _get_category_catalog(session, settings=cfg)
         cat_catalog = "\n".join(
             f"- {c['category_id']}: {c['category']} / {c['subcategory']} "
@@ -555,6 +555,17 @@ def run_structured_intake(
                         google_api_key=cfg.google_api_key,
                         temperature=0,
                         timeout=15.0,
+                        max_retries=1,
+                    )
+                elif p_mode == "qwen":
+                    from langchain_openai import ChatOpenAI
+
+                    llm = ChatOpenAI(
+                        model=p_model,
+                        api_key=SecretStr(cfg.qwen_api_key),
+                        base_url=cfg.qwen_base_url.strip() or None,
+                        temperature=0,
+                        request_timeout=15.0,
                         max_retries=1,
                     )
                 else:
@@ -642,6 +653,15 @@ def run_structured_intake(
     )
 
 
+def _sarvam_language_code(language: str) -> str:
+    """Map short ISO language code to Sarvam BCP-47 code."""
+    return {
+        "mr": "mr-IN",
+        "hi": "hi-IN",
+        "en": "en-IN",
+    }.get(language.strip().lower(), "unknown")
+
+
 def transcribe_voice_complaint(
     *,
     audio_base64: str | None = None,
@@ -653,10 +673,11 @@ def transcribe_voice_complaint(
 ) -> tuple[str, str, str]:
     """Transcribe voice audio into text for structured intake.
 
-    Validates supplied base64 audio bytes, calls Gemini multimodal audio when enabled,
-    and deterministically falls back to local mock transcription when offline/mocked.
+    Validates supplied base64 audio bytes and executes failover:
+    Sarvam AI STT (primary) -> Gemini multimodal audio -> deterministic mock fallback.
     """
     cfg = settings or get_settings()
+    raw_bytes = b""
     if audio_base64:
         try:
             raw_bytes = base64.b64decode(audio_base64.strip(), validate=True)
@@ -686,7 +707,48 @@ def transcribe_voice_complaint(
         )
         return text, detect_language(text, language), "mock_voice_transcriber"
 
-    if cfg.active_llm_mode == "gemini" and audio_base64:
+    voice_pref = cfg.voice_stt_provider.strip().lower()
+    if voice_pref == "mock":
+        return _mock_transcribe()
+
+    if voice_pref in {"auto", "sarvam"} and cfg.sarvam_api_key.strip():
+        def _sarvam_transcribe() -> tuple[str, str, str]:
+            import httpx
+
+            resp = httpx.post(
+                cfg.sarvam_api_url.strip(),
+                headers={"api-subscription-key": cfg.sarvam_api_key.strip()},
+                files={"file": (audio_filename, raw_bytes, mime_type)},
+                data={
+                    "model": cfg.sarvam_stt_model.strip() or "saaras:v4",
+                    "mode": "transcribe",
+                    "language_code": _sarvam_language_code(language),
+                },
+                timeout=20.0,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            transcript = str(payload.get("transcript") or "").strip()
+            if len(transcript) < 3:
+                raise RuntimeError("Empty transcript returned by Sarvam STT.")
+            raw_lang = str(payload.get("language_code") or "").strip().lower()
+            inferred_lang = raw_lang.split("-")[0] if raw_lang else language
+            detected = detect_language(
+                transcript,
+                inferred_lang if inferred_lang in {"en", "hi", "mr"} else language,
+            )
+            return transcript, detected, "sarvam_stt"
+
+        try:
+            sarvam_res = get_circuit_breaker("sarvam_stt").call(
+                _sarvam_transcribe, fallback=None
+            )
+            if sarvam_res is not None:
+                return sarvam_res
+        except Exception as exc:
+            logger.warning("Sarvam STT failed/open, attempting fallback (%s)", exc)
+
+    if voice_pref in {"auto", "gemini", "sarvam"} and cfg.google_api_key.strip():
         def _gemini_transcribe() -> tuple[str, str, str]:
             from langchain_google_genai import ChatGoogleGenerativeAI
 
@@ -720,9 +782,14 @@ def transcribe_voice_complaint(
                 raise RuntimeError("Empty transcript returned by Gemini audio.")
             return transcript, detect_language(transcript, language), "gemini_audio"
 
-        return get_circuit_breaker("gemini_audio").call(
-            _gemini_transcribe, fallback=_mock_transcribe
-        )
+        try:
+            gemini_res = get_circuit_breaker("gemini_audio").call(
+                _gemini_transcribe, fallback=None
+            )
+            if gemini_res is not None:
+                return gemini_res
+        except Exception as exc:
+            logger.warning("Gemini audio STT failed/open, falling back locally (%s)", exc)
 
     return _mock_transcribe()
 
@@ -730,18 +797,28 @@ def transcribe_voice_complaint(
 def _build_provider_chain(
     cfg: Settings, primary_mode: str
 ) -> list[tuple[str, str]]:
-    """Build ordered list of (mode, model) pairs for dual-model failover.
+    """Build ordered list of (mode, model) pairs for multi-provider LLM failover.
 
-    Primary provider is tried first; if the secondary provider has a valid
-    API key it is added as fallback before the local deterministic extractor.
+    Primary provider is tried first; configured secondary providers are added
+    in priority order (Qwen -> Gemini -> OpenAI) before deterministic fallback.
     """
     chain: list[tuple[str, str]] = []
-    if primary_mode == "gemini":
+    if primary_mode == "qwen":
+        chain.append(("qwen", cfg.qwen_model))
+        if cfg.google_api_key.strip():
+            chain.append(("gemini", cfg.gemini_model))
+        if cfg.openai_api_key.strip():
+            chain.append(("openai", cfg.openai_model))
+    elif primary_mode == "gemini":
         chain.append(("gemini", cfg.gemini_model))
+        if cfg.qwen_api_key.strip():
+            chain.append(("qwen", cfg.qwen_model))
         if cfg.openai_api_key.strip():
             chain.append(("openai", cfg.openai_model))
     else:
         chain.append(("openai", cfg.openai_model))
+        if cfg.qwen_api_key.strip():
+            chain.append(("qwen", cfg.qwen_model))
         if cfg.google_api_key.strip():
             chain.append(("gemini", cfg.gemini_model))
     return chain

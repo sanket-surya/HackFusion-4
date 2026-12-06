@@ -111,7 +111,9 @@ def detect_duplicate_candidates(
     Never merges or discards any grievance; preserves all grievance IDs.
     """
     cfg = settings or get_settings()
-    query_vec = compute_embedding(complaint_text, dim=cfg.embedding_dim)
+    query_vec = compute_embedding(
+        complaint_text, dim=cfg.embedding_dim, is_query=True, settings=cfg
+    )
     ref_date = submission_date.date()
 
     stmt = select(GrievanceEmbedding).where(GrievanceEmbedding.sensitive.is_(False))

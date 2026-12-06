@@ -154,6 +154,18 @@ def health_check(db: Session = Depends(get_db)) -> dict[str, object]:
     except Exception as exc:
         ml_status = {"status": "unknown", "detail": str(exc)}
 
+    voice_status: dict[str, object] = {
+        "status": "ok",
+        "provider": settings.active_voice_mode,
+        "sarvam_model": settings.sarvam_stt_model if settings.sarvam_api_key.strip() else None,
+    }
+    embedding_status: dict[str, object] = {
+        "status": "ok",
+        "provider": settings.active_embedding_mode,
+        "model": settings.embedding_model,
+        "dim": settings.embedding_dim,
+    }
+
     # Aggregate overall status
     overall = "ok"
     if db_status.get("status") == "error":
@@ -169,6 +181,8 @@ def health_check(db: Session = Depends(get_db)) -> dict[str, object]:
         "checks": {
             "db": db_status,
             "llm_provider": llm_status,
+            "voice_stt": voice_status,
+            "embeddings": embedding_status,
             "cache": cache_status,
             "langfuse": lf_status,
             "sla_monitor": sla_mon_status,

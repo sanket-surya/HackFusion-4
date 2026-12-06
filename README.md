@@ -66,7 +66,7 @@ Health: `http://127.0.0.1:8000/api/health`
 # Lint
 .\.venv\Scripts\python.exe -m ruff check --config backend\pyproject.toml backend scripts
 
-# Tests (43 tests across 11 suites)
+# Tests (47 tests across 12 suites)
 .\.venv\Scripts\python.exe -m pytest backend\tests -v
 
 # Retrain / evaluate dedicated ML sensitive-case classifier
@@ -120,7 +120,8 @@ Health: `http://127.0.0.1:8000/api/health`
 Copy `.env.example` to `.env` for optional cloud integrations:
 
 - **Database (SQLite default / Optional PostgreSQL + pgvector)**: Defaults to local SQLite (`backend/local_data/grievance_demo.db`) when `DATABASE_URL` is omitted; supports standard PostgreSQL + `pgvector` by setting `DATABASE_URL` and running `.\.venv\Scripts\python.exe -m alembic -c backend\alembic.ini upgrade head`.
-- **LLM Intake**: `LLM_PROVIDER=auto` selects Gemini (`GOOGLE_API_KEY`) ↔ OpenAI (`OPENAI_API_KEY`) failover wrapped in per-provider circuit breakers + timeouts, otherwise falls back transparently to `mock_local_structured`.
+- **LLM & Voice Intake**: `LLM_PROVIDER=auto` selects Qwen (`QWEN_API_KEY` + `QWEN_BASE_URL`) -> Gemini (`GOOGLE_API_KEY`) -> OpenAI (`OPENAI_API_KEY`) failover wrapped in per-provider circuit breakers + timeouts, falling back to `mock_local_structured`. Voice STT uses Sarvam (`SARVAM_API_KEY`, `saaras:v4`) -> Gemini Audio -> `mock_voice_transcriber`.
+- **Embeddings & Sensitive Guardrail**: `EMBEDDING_PROVIDER=auto` uses `intfloat/multilingual-e5-small` (`HF_API_TOKEN` or OpenAI-compatible URL, `384-dim`) with offline `blake2b` fallback, and `sensitive_classifier.py` blends `ComplementNB` with optional HF `IndicBERT` / `XLM-R` (`SENSITIVE_TRANSFORMER_MODEL`).
 - **Observability**: Sends traces to Langfuse when `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` are set, otherwise writes sanitized trace JSONs locally under `backend/local_data/traces/`.
 - **Cache**: Set `REDIS_URL` (e.g. `redis://localhost:6379/0`) to enable Redis-backed cache; omit to use in-memory TTL fallback.
 - **Auth**: Set `JWT_SECRET` or `JWT_JWKS_URL` for production JWT validation. When `DEMO_AUTH_ENABLED=true` (default), use `X-Demo-Role: citizen | officer | officer_basic | admin` header for local testing.
