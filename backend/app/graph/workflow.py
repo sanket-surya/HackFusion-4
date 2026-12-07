@@ -276,7 +276,6 @@ def _invoke_draft_graph(
         settings=cfg,
     )
     initial_state["trace_id"] = trace_session.trace_id
-    callbacks = trace_session.langchain_callbacks()
 
     bind = session.get_bind()
     assert isinstance(bind, Engine)
@@ -289,8 +288,6 @@ def _invoke_draft_graph(
         },
         "run_name": run_name,
     }
-    if callbacks:
-        config["callbacks"] = callbacks
 
     graph.invoke(initial_state, config=config)
     session.commit()
@@ -457,16 +454,6 @@ def resume_or_submit_grievance(
     snap = graph.get_state(config)
     if not snap or not snap.values:
         raise ValueError(f"No draft checkpoint found for thread_id={thread_id!r}.")
-
-    grievance_id = str(snap.values["grievance_id"])
-    trace_session = TraceSession.load_or_create(
-        grievance_id=grievance_id,
-        trace_id=snap.values.get("trace_id"),
-        settings=cfg,
-    )
-    callbacks = trace_session.langchain_callbacks()
-    if callbacks:
-        config["callbacks"] = callbacks
 
     resume_payload: dict[str, Any] = {
         "citizen_confirmed": bool(request.citizen_confirmed),

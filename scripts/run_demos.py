@@ -35,9 +35,19 @@ def _assert_no_cot(trace: dict[str, Any] | None) -> None:
 def run_all_demos(*, use_isolated_temp_db: bool = True) -> dict[str, Any]:
     """Run Scenarios A, B, and C end-to-end and return verified trace & result summary."""
     tmp_dir_obj: tempfile.TemporaryDirectory[str] | None = None
-    prev_db = os.environ.get("DATABASE_URL")
-    prev_local = os.environ.get("LOCAL_DATA_DIR")
-    prev_llm = os.environ.get("LLM_PROVIDER")
+    isolated_keys = (
+        "DATABASE_URL",
+        "LOCAL_DATA_DIR",
+        "LLM_PROVIDER",
+        "VOICE_STT_PROVIDER",
+        "LANGFUSE_ENABLED",
+        "QWEN_API_KEY",
+        "GOOGLE_API_KEY",
+        "SARVAM_API_KEY",
+        "LANGFUSE_PUBLIC_KEY",
+        "LANGFUSE_SECRET_KEY",
+    )
+    prev_env = {k: os.environ.get(k) for k in isolated_keys}
 
     try:
         if use_isolated_temp_db:
@@ -45,7 +55,17 @@ def run_all_demos(*, use_isolated_temp_db: bool = True) -> dict[str, Any]:
             tmp_path = Path(tmp_dir_obj.name)
             os.environ["DATABASE_URL"] = f"sqlite:///{(tmp_path / 'demo.db').as_posix()}"
             os.environ["LOCAL_DATA_DIR"] = str(tmp_path)
-        os.environ.setdefault("LLM_PROVIDER", "mock")
+        os.environ["LLM_PROVIDER"] = "mock"
+        os.environ["VOICE_STT_PROVIDER"] = "mock"
+        os.environ["LANGFUSE_ENABLED"] = "false"
+        for key_name in (
+            "QWEN_API_KEY",
+            "GOOGLE_API_KEY",
+            "SARVAM_API_KEY",
+            "LANGFUSE_PUBLIC_KEY",
+            "LANGFUSE_SECRET_KEY",
+        ):
+            os.environ[key_name] = ""
         get_settings.cache_clear()
 
         settings = get_settings()
@@ -186,18 +206,11 @@ def run_all_demos(*, use_isolated_temp_db: bool = True) -> dict[str, Any]:
 
         return report
     finally:
-        if prev_db is None:
-            os.environ.pop("DATABASE_URL", None)
-        else:
-            os.environ["DATABASE_URL"] = prev_db
-        if prev_local is None:
-            os.environ.pop("LOCAL_DATA_DIR", None)
-        else:
-            os.environ["LOCAL_DATA_DIR"] = prev_local
-        if prev_llm is None:
-            os.environ.pop("LLM_PROVIDER", None)
-        else:
-            os.environ["LLM_PROVIDER"] = prev_llm
+        for key, prev_val in prev_env.items():
+            if prev_val is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = prev_val
         get_settings.cache_clear()
         if tmp_dir_obj is not None:
             try:

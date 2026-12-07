@@ -109,9 +109,7 @@ def retrieve_supporting_cases(
     supporting evidence only.
     """
     cfg = settings or get_settings()
-    query_vec = compute_embedding(
-        query_text, dim=cfg.embedding_dim, is_query=True, settings=cfg
-    )
+    query_vec = compute_embedding(query_text, dim=cfg.embedding_dim)
 
     cutoff = (
         date.today() - timedelta(days=window_days)
@@ -234,7 +232,7 @@ def index_live_grievance_embedding(
             locality=locality,
         )
 
-    vec = compute_embedding(search_text, dim=cfg.embedding_dim, is_query=False, settings=cfg)
+    vec = compute_embedding(search_text, dim=cfg.embedding_dim)
     existing = session.get(GrievanceEmbedding, emb_id)
     if existing is None:
         session.add(

@@ -512,7 +512,7 @@ def run_structured_intake(
     language = detect_language(complaint_text, language)
     classification_text = _transliterate_to_english(complaint_text, language)
 
-    if mode in {"qwen", "gemini", "openai"}:
+    if mode in {"qwen", "gemini"}:
         categories = _get_category_catalog(session, settings=cfg)
         cat_catalog = "\n".join(
             f"- {c['category_id']}: {c['category']} / {c['subcategory']} "
@@ -555,9 +555,9 @@ def run_structured_intake(
                         google_api_key=cfg.google_api_key,
                         temperature=0,
                         timeout=15.0,
-                        max_retries=1,
+                        max_retries=0,
                     )
-                elif p_mode == "qwen":
+                else:
                     from langchain_openai import ChatOpenAI
 
                     llm = ChatOpenAI(
@@ -566,17 +566,7 @@ def run_structured_intake(
                         base_url=cfg.qwen_base_url.strip() or None,
                         temperature=0,
                         request_timeout=15.0,
-                        max_retries=1,
-                    )
-                else:
-                    from langchain_openai import ChatOpenAI
-
-                    llm = ChatOpenAI(
-                        model=p_model,
-                        api_key=SecretStr(cfg.openai_api_key),
-                        temperature=0,
-                        request_timeout=15.0,
-                        max_retries=1,
+                        max_retries=0,
                     )
 
                 structured = llm.with_structured_output(
@@ -591,20 +581,8 @@ def run_structured_intake(
                     raise RuntimeError(f"{p_mode} returned invalid structured payload.")
 
                 if parsed.category_id not in valid_ids:
-                    logger.warning(
-                        "LLM provider %s returned unknown category_id=%r; "
-                        "falling back to deterministic extractor.",
-                        p_mode,
-                        parsed.category_id,
-                    )
-                    return _fallback_extract(
-                        session,
-                        complaint_text=complaint_text,
-                        classification_text=classification_text,
-                        location_hint=location_hint,
-                        taluka_hint=taluka_hint,
-                        locality_hint=locality_hint,
-                        settings=cfg,
+                    raise RuntimeError(
+                        f"{p_mode} returned unknown category_id={parsed.category_id!r}."
                     )
                 tal, loc, fmt = _extract_location(
                     classification_text,
@@ -619,9 +597,15 @@ def run_structured_intake(
 
                 usage = getattr(raw_msg, "usage_metadata", None) or {}
                 est_prompt = max(80, len(system_prompt.split()) + len(user_prompt.split()))
-                prompt_tokens = int(usage.get("input_tokens") or est_prompt)
-                completion_tokens = int(usage.get("output_tokens") or 85)
-                total_tokens = int(usage.get("total_tokens") or (prompt_tokens + completion_tokens))
+                prompt_tokens = int(
+                    usage.get("input_tokens") or usage.get("prompt_tokens") or est_prompt
+                )
+                completion_tokens = int(
+                    usage.get("output_tokens") or usage.get("completion_tokens") or 85
+                )
+                total_tokens = int(
+                    usage.get("total_tokens") or (prompt_tokens + completion_tokens)
+                )
                 return parsed, IntakeMetadata(
                     llm_mode=p_mode,
                     model_name=p_model,
@@ -757,7 +741,7 @@ def transcribe_voice_complaint(
                 google_api_key=cfg.google_api_key,
                 temperature=0,
                 timeout=15.0,
-                max_retries=1,
+                max_retries=0,
             )
             msg = HumanMessage(
                 content=[
@@ -797,28 +781,18 @@ def transcribe_voice_complaint(
 def _build_provider_chain(
     cfg: Settings, primary_mode: str
 ) -> list[tuple[str, str]]:
-    """Build ordered list of (mode, model) pairs for multi-provider LLM failover.
+    """Build ordered list of (mode, model) pairs for Qwen <-> Gemini LLM failover.
 
-    Primary provider is tried first; configured secondary providers are added
-    in priority order (Qwen -> Gemini -> OpenAI) before deterministic fallback.
+    Primary provider is tried first; configured secondary provider is added before
+    deterministic local fallback.
     """
     chain: list[tuple[str, str]] = []
     if primary_mode == "qwen":
         chain.append(("qwen", cfg.qwen_model))
         if cfg.google_api_key.strip():
             chain.append(("gemini", cfg.gemini_model))
-        if cfg.openai_api_key.strip():
-            chain.append(("openai", cfg.openai_model))
     elif primary_mode == "gemini":
         chain.append(("gemini", cfg.gemini_model))
         if cfg.qwen_api_key.strip():
             chain.append(("qwen", cfg.qwen_model))
-        if cfg.openai_api_key.strip():
-            chain.append(("openai", cfg.openai_model))
-    else:
-        chain.append(("openai", cfg.openai_model))
-        if cfg.qwen_api_key.strip():
-            chain.append(("qwen", cfg.qwen_model))
-        if cfg.google_api_key.strip():
-            chain.append(("gemini", cfg.gemini_model))
     return chain

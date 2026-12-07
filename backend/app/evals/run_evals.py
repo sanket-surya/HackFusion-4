@@ -71,6 +71,13 @@ def run_eval_suite() -> dict[str, Any]:
             database_url=f"sqlite:///{(tmp_path / 'eval.db').as_posix()}",
             local_data_dir=str(tmp_path),
             llm_provider="mock",
+            voice_stt_provider="mock",
+            langfuse_enabled=False,
+            qwen_api_key="",
+            google_api_key="",
+            sarvam_api_key="",
+            langfuse_public_key="",
+            langfuse_secret_key="",
             demo_auth_enabled=True,
         )
         init_db(cfg)

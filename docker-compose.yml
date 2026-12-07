@@ -42,10 +42,17 @@ services:
       DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://${POSTGRES_USER:-hackfusion}:${POSTGRES_PASSWORD:-hackfusion_local}@postgres:5432/${POSTGRES_DB:-hackfusion}}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       LLM_PROVIDER: ${LLM_PROVIDER:-auto}
+      QWEN_API_KEY: ${QWEN_API_KEY:-}
+      QWEN_BASE_URL: ${QWEN_BASE_URL:-https://dashscope-intl.aliyuncs.com/compatible-mode/v1}
+      QWEN_MODEL: ${QWEN_MODEL:-qwen-plus}
       GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
       GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
-      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
-      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+      VOICE_STT_PROVIDER: ${VOICE_STT_PROVIDER:-auto}
+      SARVAM_API_KEY: ${SARVAM_API_KEY:-}
+      SARVAM_STT_MODEL: ${SARVAM_STT_MODEL:-saaras:v4}
+      SARVAM_API_URL: ${SARVAM_API_URL:-https://api.sarvam.ai/speech-to-text}
+      SENSITIVE_CLASSIFIER_ENABLED: ${SENSITIVE_CLASSIFIER_ENABLED:-true}
+      SENSITIVE_CLASSIFIER_PATH: ${SENSITIVE_CLASSIFIER_PATH:-backend/app/ml/artifacts/sensitive_classifier.joblib}
       JWT_SECRET: ${JWT_SECRET:-}
       JWT_JWKS_URL: ${JWT_JWKS_URL:-}
       JWT_ISSUER: ${JWT_ISSUER:-}

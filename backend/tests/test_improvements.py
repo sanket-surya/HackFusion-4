@@ -29,11 +29,17 @@ def test_dual_model_failover_chain_and_per_provider_breakers() -> None:
         update={
             "llm_provider": "gemini",
             "google_api_key": "fake-gemini-key",
-            "openai_api_key": "fake-openai-key",
+            "qwen_api_key": "fake-qwen-key",
         }
     )
-    chain = _build_provider_chain(cfg, "gemini")
-    assert chain == [("gemini", cfg.gemini_model), ("openai", cfg.openai_model)]
+    assert _build_provider_chain(cfg, "gemini") == [
+        ("gemini", cfg.gemini_model),
+        ("qwen", cfg.qwen_model),
+    ]
+    assert _build_provider_chain(cfg, "qwen") == [
+        ("qwen", cfg.qwen_model),
+        ("gemini", cfg.gemini_model),
+    ]
 
     breaker = CircuitBreaker(failure_threshold=3, recovery_timeout_s=60.0, name="test-llm")
     assert breaker.state == "CLOSED"
@@ -51,16 +57,16 @@ def test_dual_model_failover_chain_and_per_provider_breakers() -> None:
     breaker.reset()
     assert breaker.state == "CLOSED"
 
-    # Per-provider breakers stay isolated: tripping gemini does not open openai
+    # Per-provider breakers stay isolated: tripping gemini does not open qwen
     gem = get_circuit_breaker("gemini")
-    oai = get_circuit_breaker("openai")
+    qwen = get_circuit_breaker("qwen")
     gem.reset()
-    oai.reset()
+    qwen.reset()
     for _ in range(3):
         gem.call(_always_fail, fallback=lambda: "err")
     states = get_all_breaker_states()
     assert states["gemini"]["state"] == "OPEN"
-    assert states["openai"]["state"] == "CLOSED"
+    assert states["qwen"]["state"] == "CLOSED"
     gem.reset()
     get_settings.cache_clear()
 

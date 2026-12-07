@@ -74,8 +74,9 @@ def health_check(db: Session = Depends(get_db)) -> dict[str, object]:
     except Exception as exc:
         db_status = {"status": "error", "detail": str(exc)}
 
-    # --- LLM + circuit breaker ---
+    # --- LLM + circuit breaker (scoped strictly to LLM breakers) ---
     llm_status: dict[str, object]
+    all_breakers: dict[str, dict[str, object]] = {}
     try:
         from backend.app.services.circuit_breaker import (
             get_all_breaker_states,
@@ -84,15 +85,18 @@ def health_check(db: Session = Depends(get_db)) -> dict[str, object]:
 
         cb = get_circuit_breaker()
         all_breakers = get_all_breaker_states()
+        llm_breakers = {
+            k: v for k, v in all_breakers.items() if k in {"llm", "qwen", "gemini"}
+        }
         any_open = cb.state == "OPEN" or any(
-            info.get("state") == "OPEN" for info in all_breakers.values()
+            info.get("state") == "OPEN" for info in llm_breakers.values()
         )
         llm_status = {
             "status": "degraded" if any_open else "ok",
             "provider": settings.active_llm_mode,
             "circuit_breaker": cb.state,
             "failure_count": cb.failure_count,
-            "providers": all_breakers,
+            "providers": llm_breakers,
         }
         if any_open:
             llm_status["note"] = "Circuit OPEN — automatic failover/local fallback active"
@@ -154,15 +158,19 @@ def health_check(db: Session = Depends(get_db)) -> dict[str, object]:
     except Exception as exc:
         ml_status = {"status": "unknown", "detail": str(exc)}
 
+    stt_breakers = {
+        k: v for k, v in all_breakers.items() if k in {"sarvam_stt", "gemini_audio"}
+    }
+    stt_degraded = any(info.get("state") == "OPEN" for info in stt_breakers.values())
     voice_status: dict[str, object] = {
-        "status": "ok",
+        "status": "degraded" if stt_degraded else "ok",
         "provider": settings.active_voice_mode,
         "sarvam_model": settings.sarvam_stt_model if settings.sarvam_api_key.strip() else None,
+        "breakers": stt_breakers,
     }
     embedding_status: dict[str, object] = {
         "status": "ok",
-        "provider": settings.active_embedding_mode,
-        "model": settings.embedding_model,
+        "mode": "local_deterministic_384",
         "dim": settings.embedding_dim,
     }
 

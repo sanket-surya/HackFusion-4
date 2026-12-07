@@ -94,7 +94,7 @@ def _derive_otel_trace_id(seed_value: str) -> str:
 
 
 class TraceSession:
-    """Collects Langfuse v5 OTEL spans/LangGraph callbacks and persists local trace artifacts."""
+    """Collects Langfuse v5 OTEL spans and persists sanitized local trace artifacts."""
 
     def __init__(
         self,
@@ -139,22 +139,6 @@ class TraceSession:
             self.langfuse_mode = "local_trace_fallback"
             self._lf_client = None
 
-    def langchain_callbacks(self) -> list[Any]:
-        """Return Langfuse LangChain/LangGraph CallbackHandler bound to this trace_id."""
-        if self._lf_client is None:
-            return []
-        try:
-            from langfuse.langchain import CallbackHandler
-
-            handler = CallbackHandler(
-                public_key=self.settings.langfuse_public_key,
-                trace_context={"trace_id": self.otel_trace_id},
-            )
-            return [handler]
-        except Exception as exc:
-            logger.warning("Langfuse CallbackHandler skipped (%s)", exc)
-            return []
-
     @classmethod
     def load_or_create(
         cls,
@@ -193,7 +177,16 @@ class TraceSession:
         """Record a typed observation both in local trace JSON and Langfuse v5 OTEL SDK."""
         now = datetime.now(UTC)
         safe_attrs = dict(attributes or {})
-        for forbidden in ("chain_of_thought", "reasoning", "internal_monologue"):
+        for forbidden in (
+            "chain_of_thought",
+            "reasoning",
+            "internal_monologue",
+            "original_text",
+            "description",
+            "audio_base64",
+            "transcript_override",
+            "citizen_id",
+        ):
             safe_attrs.pop(forbidden, None)
         if model_name:
             safe_attrs["model_name"] = model_name

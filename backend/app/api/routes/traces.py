@@ -24,6 +24,13 @@ _SENSITIVE_SPAN_KEYS = (
     "department_id",
     "possible_duplicate_ids",
     "location",
+    "taluka",
+    "locality",
+    "blocking_flags",
+    "ml_sensitive_flagged",
+    "ml_sensitive_probability",
+    "audio_filename",
+    "route",
 )
 
 
@@ -33,16 +40,31 @@ def _is_grievance_protected(db: Session, grievance_id: str) -> tuple[bool, str |
     row = db.get(Grievance, grievance_id)
     if row is not None:
         return bool(row.sensitive or row.identity_hiding), row.citizen_id
-    # Also check paused drafts in graph_checkpoints so pre-confirmation drafts are redacted
+    # Aggregate across all matching GraphCheckpoint rows so same-timestamp writes cannot
+    # accidentally return an earlier pre-classification checkpoint (sensitive=False).
     ckpts = db.scalars(
-        select(GraphCheckpoint).order_by(GraphCheckpoint.updated_at.desc()).limit(50)
-    ).all()
+        select(GraphCheckpoint).order_by(
+            GraphCheckpoint.updated_at.desc(),
+            GraphCheckpoint.checkpoint_id.desc(),
+        )
+    )
+    found_any = False
+    is_prot = False
+    cit_id: str | None = None
     for ckpt in ckpts:
         state = ckpt.state_json or {}
         if state.get("grievance_id") == grievance_id:
-            is_prot = bool(state.get("sensitive") or state.get("identity_hiding"))
-            cit_id = str(state.get("citizen_id")) if state.get("citizen_id") else None
-            return is_prot, cit_id
+            found_any = True
+            if (
+                state.get("sensitive")
+                or state.get("identity_hiding")
+                or state.get("ml_sensitive_flagged")
+            ):
+                is_prot = True
+            if cit_id is None and state.get("citizen_id"):
+                cit_id = str(state["citizen_id"])
+    if found_any:
+        return is_prot, cit_id
     return False, None
 
 
@@ -51,7 +73,7 @@ def _sanitize_trace_for_viewer(
 ) -> dict[str, Any]:
     grievance_id = str(record.get("grievance_id") or "")
     is_protected, citizen_id = _is_grievance_protected(db, grievance_id)
-    if not is_protected or can_view_sensitive(actor, citizen_id=citizen_id, allow_basic=True):
+    if not is_protected or can_view_sensitive(actor, citizen_id=citizen_id, allow_basic=False):
         return record
     sanitized_spans: list[dict[str, Any]] = []
     for sp in record.get("spans", []):
@@ -87,8 +109,11 @@ def get_trace_by_id(
         resolved_trace_id = row.trace_id if row else None
         if not resolved_trace_id:
             for ckpt in db.scalars(
-                select(GraphCheckpoint).order_by(GraphCheckpoint.updated_at.desc()).limit(50)
-            ).all():
+                select(GraphCheckpoint).order_by(
+                    GraphCheckpoint.updated_at.desc(),
+                    GraphCheckpoint.checkpoint_id.desc(),
+                )
+            ):
                 st = ckpt.state_json or {}
                 if st.get("grievance_id") == trace_or_grievance_id and st.get("trace_id"):
                     resolved_trace_id = str(st["trace_id"])

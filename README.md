@@ -32,7 +32,7 @@ backend/app/
                     #   RAG (PostgreSQL SQL RRF), duplicates + cluster surge,
                     #   SLA, sla_monitor, redaction, work_orders
 backend/alembic/    # Alembic DDL migrations targeting PostgreSQL or SQLite
-backend/tests/      # pytest suite (43 tests across 11 modules)
+backend/tests/      # pytest suite (47 tests across 12 modules)
 db/migrations/      # PostgreSQL + pgvector DDL, HNSW/GIN indexes, and session-GUC RLS policies
 scripts/            # CSV seeder (seed_datasets.py), ML trainer (train_sensitive_classifier.py), demos (run_demos.py)
 ```
@@ -120,8 +120,8 @@ Health: `http://127.0.0.1:8000/api/health`
 Copy `.env.example` to `.env` for optional cloud integrations:
 
 - **Database (SQLite default / Optional PostgreSQL + pgvector)**: Defaults to local SQLite (`backend/local_data/grievance_demo.db`) when `DATABASE_URL` is omitted; supports standard PostgreSQL + `pgvector` by setting `DATABASE_URL` and running `.\.venv\Scripts\python.exe -m alembic -c backend\alembic.ini upgrade head`.
-- **LLM & Voice Intake**: `LLM_PROVIDER=auto` selects Qwen (`QWEN_API_KEY` + `QWEN_BASE_URL`) -> Gemini (`GOOGLE_API_KEY`) -> OpenAI (`OPENAI_API_KEY`) failover wrapped in per-provider circuit breakers + timeouts, falling back to `mock_local_structured`. Voice STT uses Sarvam (`SARVAM_API_KEY`, `saaras:v4`) -> Gemini Audio -> `mock_voice_transcriber`.
-- **Embeddings & Sensitive Guardrail**: `EMBEDDING_PROVIDER=auto` uses `intfloat/multilingual-e5-small` (`HF_API_TOKEN` or OpenAI-compatible URL, `384-dim`) with offline `blake2b` fallback, and `sensitive_classifier.py` blends `ComplementNB` with optional HF `IndicBERT` / `XLM-R` (`SENSITIVE_TRANSFORMER_MODEL`).
-- **Observability**: Sends traces to Langfuse when `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` are set, otherwise writes sanitized trace JSONs locally under `backend/local_data/traces/`.
+- **LLM & Voice Intake**: `LLM_PROVIDER=auto` selects Qwen (`QWEN_API_KEY` + `QWEN_BASE_URL`) -> Gemini (`GOOGLE_API_KEY`) failover wrapped in per-provider circuit breakers + timeouts, falling back to `mock_local_structured`. Voice STT uses Sarvam (`SARVAM_API_KEY`, `saaras:v4`) -> Gemini Audio -> `mock_voice_transcriber`.
+- **Local Embeddings & Sensitive Guardrail**: Uses deterministic offline 384-dim `blake2b` + multilingual synonym embeddings (zero network calls/mismatch) and the local `ComplementNB` sensitive-case classifier (`backend/app/ml/artifacts/sensitive_classifier.joblib`).
+- **Observability**: Sends sanitized node spans to Langfuse when `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` are set (raw complaint text, audio payloads, and PII are scrubbed before export and never streamed via graph callbacks), otherwise writes sanitized trace JSONs locally under `backend/local_data/traces/`.
 - **Cache**: Set `REDIS_URL` (e.g. `redis://localhost:6379/0`) to enable Redis-backed cache; omit to use in-memory TTL fallback.
 - **Auth**: Set `JWT_SECRET` or `JWT_JWKS_URL` for production JWT validation. When `DEMO_AUTH_ENABLED=true` (default), use `X-Demo-Role: citizen | officer | officer_basic | admin` header for local testing.

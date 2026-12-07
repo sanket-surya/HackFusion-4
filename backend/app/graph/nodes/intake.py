@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from backend.app.config import Settings, get_settings
 from backend.app.db.models import CategoryMaster, DepartmentDirectory
 from backend.app.graph.state import GrievanceState
+from backend.app.ml.sensitive_classifier import predict_sensitivity
 from backend.app.observability.langfuse_client import SpanTimer, TraceSession
 from backend.app.policy.confidence import evaluate_confidence
 from backend.app.services.intake_llm import (
@@ -251,14 +252,23 @@ def structured_validation_node(
         affected_scope=state.get("affected_scope", "LOCALITY"),
     )
 
+    ml_pred = predict_sensitivity(
+        str(state.get("original_text") or state.get("description") or ""),
+        settings=cfg,
+    )
+    ml_flagged = bool(ml_pred.model_loaded and ml_pred.is_sensitive)
+    is_sensitive = (bool(cat.sensitive) if cat else False) or ml_flagged
+    auto_res = bool(cat.auto_resolution_allowed) if (cat and not ml_flagged) else False
+
     return {
         **state,
         "confidence": conf,
         "confidence_level": conf_level,
         "subcategory": cat.subcategory if cat else state.get("subcategory"),
-        "sensitive": bool(cat.sensitive) if cat else False,
+        "sensitive": is_sensitive,
         "identity_hiding": bool(cat.identity_hiding) if cat else False,
-        "auto_resolution_allowed": bool(cat.auto_resolution_allowed) if cat else False,
+        "auto_resolution_allowed": auto_res,
+        "ml_sensitive_flagged": ml_flagged,
         "department_id": cat.responsible_department_id if cat else state.get("department_id"),
         "sla_days": cat.sla_days if cat else state.get("sla_days"),
         "priority": resolved_priority,
