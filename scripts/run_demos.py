@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi.testclient import TestClient
+from sqlalchemy.exc import SQLAlchemyError
 
 logger = logging.getLogger(__name__)
 
@@ -217,7 +218,7 @@ def run_all_demos(*, use_isolated_temp_db: bool = True) -> dict[str, Any]:
                 from backend.app.db.session import get_engine
 
                 get_engine(get_settings()).dispose()
-            except Exception as exc:
+            except (OSError, SQLAlchemyError, RuntimeError) as exc:
                 logger.debug("Engine dispose skipped during cleanup: %s", exc)
             tmp_dir_obj.cleanup()
 

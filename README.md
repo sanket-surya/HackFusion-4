@@ -53,7 +53,8 @@ python -m venv .venv
 .\.venv\Scripts\uvicorn.exe backend.app.main:app --reload --port 8000
 ```
 
-API root: `http://127.0.0.1:8000/` → returns service overview and endpoint map  
+Portal UI (`Accept: text/html`): `http://127.0.0.1:8000/` (or `http://127.0.0.1:8000/portal`)  
+API root (JSON clients): `http://127.0.0.1:8000/` (`portal_url: "/portal"`)  
 Swagger UI: `http://127.0.0.1:8000/docs`  
 Health: `http://127.0.0.1:8000/api/health`
 
@@ -88,7 +89,8 @@ Health: `http://127.0.0.1:8000/api/health`
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `GET` | `/` | Service overview + endpoint map |
+| `GET` | `/` | Sutra Portal UI for browsers (`Accept: text/html`) or service overview JSON for API clients |
+| `GET` | `/portal` | Sutra Municipal Services Portal UI (`Index.html`) |
 | `GET` | `/api/health` | Health check with DB status |
 | `GET` | `/docs` | Interactive Swagger UI |
 | `POST` | `/api/intake/draft` | Draft extraction (pauses on LangGraph `interrupt()`) |

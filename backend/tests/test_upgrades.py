@@ -207,10 +207,17 @@ def test_workflow_idempotency_priority_sync_and_middleware(
 
     app = create_app()
     with TestClient(app) as client:
-        # 1. Middleware headers + root + /api/health alias
+        # 1. Middleware headers + root (JSON & browser HTML) + /portal + /api/health alias
         root = client.get("/")
         assert root.status_code == 200
         assert root.json()["docs_url"] == "/docs"
+        assert root.json()["portal_url"] == "/portal"
+        browser_root = client.get("/", headers={"Accept": "text/html,application/xhtml+xml"})
+        assert browser_root.status_code == 200
+        assert "Sutra" in browser_root.text
+        portal_page = client.get("/portal")
+        assert portal_page.status_code == 200
+        assert "/api/intake/draft" in portal_page.text
         health = client.get("/api/health", headers={"X-Request-ID": "req-verify-01"})
         assert health.status_code == 200
         assert health.json()["status"] == "ok"

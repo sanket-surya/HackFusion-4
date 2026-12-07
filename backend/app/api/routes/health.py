@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import HTMLResponse, JSONResponse
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -15,34 +17,44 @@ from backend.app.db.session import get_db
 router = APIRouter(tags=["health"])
 
 
-@router.get("/")
-def api_root() -> dict[str, object]:
-    """Return API overview and interactive documentation URLs."""
+@router.get("/", response_model=None)
+def api_root(request: Request) -> HTMLResponse | JSONResponse:
+    """Serve Sutra Portal for browsers (`Accept: text/html`) or API overview JSON."""
+    accept = request.headers.get("accept", "").lower()
+    if "text/html" in accept:
+        for candidate in ("Index.html", "Frontend civictriage_municipal_services_portal.html"):
+            if (_REPO_ROOT / candidate).is_file():
+                return serve_portal()
+
     settings = get_settings()
-    return {
-        "service": settings.app_name,
-        "status": "ok",
-        "docs_url": "/docs",
-        "redoc_url": "/redoc",
-        "openapi_url": "/openapi.json",
-        "health_url": "/api/health",
-        "endpoints": {
-            "intake_draft": "POST /api/intake/draft",
-            "intake_voice": "POST /api/intake/voice",
-            "intake_status": "GET /api/intake/status/{grievance_id}",
-            "submit_grievance": "POST /api/grievances",
-            "list_grievances": "GET /api/grievances",
-            "grievance_detail": "GET /api/grievances/{id}",
-            "review_queue": "GET /api/review-queue",
-            "work_orders": "GET / POST /api/work-orders",
-            "hotspots": "GET /api/analytics/hotspots",
-            "metrics": "GET /api/operations/metrics",
-            "audit_logs": "GET /api/audit-logs",
-            "traces": "GET /api/traces/{trace_or_grievance_id}",
-            "categories": "GET /api/categories",
-            "departments": "GET /api/departments",
-        },
-    }
+    return JSONResponse(
+        content={
+            "service": settings.app_name,
+            "status": "ok",
+            "portal_url": "/portal",
+            "docs_url": "/docs",
+            "redoc_url": "/redoc",
+            "openapi_url": "/openapi.json",
+            "health_url": "/api/health",
+            "endpoints": {
+                "portal": "GET /portal",
+                "intake_draft": "POST /api/intake/draft",
+                "intake_voice": "POST /api/intake/voice",
+                "intake_status": "GET /api/intake/status/{grievance_id}",
+                "submit_grievance": "POST /api/grievances",
+                "list_grievances": "GET /api/grievances",
+                "grievance_detail": "GET /api/grievances/{id}",
+                "review_queue": "GET /api/review-queue",
+                "work_orders": "GET / POST /api/work-orders",
+                "hotspots": "GET /api/analytics/hotspots",
+                "metrics": "GET /api/operations/metrics",
+                "audit_logs": "GET /api/audit-logs",
+                "traces": "GET /api/traces/{trace_or_grievance_id}",
+                "categories": "GET /api/categories",
+                "departments": "GET /api/departments",
+            },
+        }
+    )
 
 
 @router.get("/health")
@@ -201,3 +213,19 @@ def health_check(db: Session = Depends(get_db)) -> dict[str, object]:
             "demonstration artifacts; external contacts/webhooks are never called."
         ),
     }
+
+
+_REPO_ROOT = Path(__file__).resolve().parents[4]
+
+
+@router.get("/portal", response_class=HTMLResponse, include_in_schema=False)
+def serve_portal() -> HTMLResponse:
+    """Serve the Sutra Municipal Services Portal static HTML UI without altering its stack."""
+    for candidate in ("Index.html", "Frontend civictriage_municipal_services_portal.html"):
+        portal_path = _REPO_ROOT / candidate
+        if portal_path.is_file():
+            return HTMLResponse(
+                content=portal_path.read_text(encoding="utf-8"),
+                status_code=200,
+            )
+    raise HTTPException(status_code=404, detail="Sutra portal HTML file not found.")
