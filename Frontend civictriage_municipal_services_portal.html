@@ -286,7 +286,7 @@
                 <line x1="12" y1="19" x2="12" y2="22" />
               </svg>
               <span id="voice-label">Voice input</span>
-              <span id="voice-mode-badge" class="px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide rounded bg-indigo-50 text-indigo-600">STT</span>
+              <span id="voice-mode-badge" class="px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide rounded bg-indigo-50 text-indigo-600">Mic</span>
             </button>
 
             <label id="voice-file-label" class="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 cursor-pointer transition">
@@ -547,7 +547,7 @@
       <div>
         <div class="text-[11px] font-semibold tracking-widest text-slate-500 uppercase mb-1.5">Citizen Services</div>
         <h1 class="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900">Follow your request.</h1>
-        <p class="text-sm text-slate-500 mt-1.5">Inspect live SLA timers, supporting precedents, audit trail, AI trace spans, or raise a citizen dispute.</p>
+        <p class="text-sm text-slate-500 mt-1.5">Check your grievance status, department updates, target timeline, or request a manual review.</p>
       </div>
 
       <!-- Search Card -->
@@ -913,6 +913,9 @@
       demoRole = localStorage.getItem('sutra_role') || 'citizen';
       demoActor = localStorage.getItem('sutra_actor') || (demoRole === 'citizen' ? 'demo-citizen' : 'officer-nanded-01');
     } catch (e) {}
+    function isOfficerRole() {
+      return ['officer', 'officer_basic', 'admin'].includes(demoRole);
+    }
 
     let backendOnline = false;
     let systemHealth = null;
@@ -1111,8 +1114,7 @@
         departmentsCatalog = Array.isArray(depts) ? depts : [];
 
         dot.className = 'w-2 h-2 rounded-full bg-emerald-500';
-        const llmMode = health?.checks?.llm_provider?.provider || 'local';
-        txt.textContent = `FastAPI Live · ${llmMode}`;
+        txt.textContent = isOfficerRole() ? 'Live · Ops Ready' : 'Portal Online';
         populateCatalogControls();
         await refreshSharedTickets();
       } catch (err) {
@@ -1222,7 +1224,7 @@
         sla: '5 days target',
         confidence: 86,
         sensitive: false,
-        rationale: 'Live preview estimate. Click "Analyze & Review Draft" for full LangGraph AI + RAG extraction.'
+        rationale: 'Live preview estimate. Click "Analyze & Review Draft" to verify details and confirm.'
       };
     }
 
@@ -1294,19 +1296,18 @@
       const missList = document.getElementById('prev-missing-list');
 
       if (draftObj) {
-        document.getElementById('prev-mode-chip').textContent = `LangGraph · ${draftObj.llm_mode || 'ai'}`;
-        document.getElementById('prev-category').textContent = `${draftObj.subcategory || draftObj.category || 'Unassigned'} (${draftObj.category_id || 'N/A'})`;
+        document.getElementById('prev-mode-chip').textContent = 'Verified Draft';
+        document.getElementById('prev-category').textContent = `${draftObj.subcategory || draftObj.category || 'Unassigned'}${isOfficerRole() && draftObj.category_id ? ' (' + draftObj.category_id + ')' : ''}`;
         const pct = draftObj.confidence != null ? Math.round(Number(draftObj.confidence) * 100) : 0;
         document.getElementById('prev-confidence').textContent = `${pct}% (${draftObj.confidence_level || 'LOW'})`;
         document.getElementById('prev-rationale').textContent = draftObj.confidence_notice || draftObj.policy_preview || '';
-        document.getElementById('prev-team').textContent = `${draftObj.department_name || 'Pending Assignment'} (${draftObj.department_id || 'TBD'})`;
+        document.getElementById('prev-team').textContent = `${draftObj.department_name || 'Pending Assignment'}${isOfficerRole() && draftObj.department_id ? ' (' + draftObj.department_id + ')' : ''}`;
         document.getElementById('prev-sla').textContent = draftObj.policy_preview || 'Policy check pending';
         setBadgeElement(document.getElementById('prev-priority-badge'), priorityBadgeHtml(draftObj.priority || draftObj.urgency));
 
         signalsEl.innerHTML = [
           `<span class="px-2 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-medium text-slate-600">Sentiment: <strong>${escapeHtml(draftObj.sentiment || 'CONCERNED')}</strong></span>`,
-          `<span class="px-2 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-medium text-slate-600">Scope: <strong>${escapeHtml(draftObj.affected_scope || 'LOCALITY')}</strong></span>`,
-          draftObj.trace_id ? `<span class="px-2 py-0.5 rounded bg-indigo-50 border border-indigo-100 text-[10px] font-mono text-indigo-700">${escapeHtml(draftObj.trace_id)}</span>` : ''
+          `<span class="px-2 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-medium text-slate-600">Scope: <strong>${escapeHtml(draftObj.affected_scope || 'LOCALITY')}</strong></span>`
         ].join('');
 
         sensBanner.classList.toggle('hidden', !(draftObj.sensitive || draftObj.identity_hiding));
@@ -1324,7 +1325,7 @@
         document.getElementById('prev-team').textContent = res.team;
         document.getElementById('prev-sla').textContent = res.sla;
         setBadgeElement(document.getElementById('prev-priority-badge'), priorityBadgeHtml(res.priority));
-        signalsEl.innerHTML = `<span class="px-2 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-medium text-slate-500">Click Analyze to run LangGraph Draft</span>`;
+        signalsEl.innerHTML = `<span class="px-2 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-medium text-slate-500">Click Analyze to prepare draft for confirmation</span>`;
         sensBanner.classList.toggle('hidden', !res.sensitive);
         missBanner.classList.add('hidden');
       }
@@ -1353,6 +1354,12 @@
     });
 
     async function requestIntakeDraft() {
+      if (currentDraft && !confirmPanel.classList.contains('hidden')) {
+        confirmPanel.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        document.getElementById('confirm-submit-btn').focus();
+        showToast('Please review & click Confirm & Submit Grievance below.');
+        return;
+      }
       const text = issueInput.value.trim();
       if (text.length < 3) {
         showToast('Please describe the issue first.');
@@ -1360,12 +1367,12 @@
         return;
       }
       if (!backendOnline) {
-        showToast('Backend offline — start FastAPI on :8000 to generate persisted drafts.');
+        showToast('Portal is offline — please start the server to submit.');
         return;
       }
       const btnOrig = submitBtn.innerHTML;
       submitBtn.disabled = true;
-      submitBtn.textContent = 'Running LangGraph Intake Draft...';
+      submitBtn.textContent = 'Analyzing & preparing draft...';
       try {
         const payload = {
           complaint_text: text,
@@ -1464,9 +1471,10 @@
         await refreshSharedTickets();
 
         const dupCount = Array.isArray(res.possible_duplicates) ? res.possible_duplicates.length : 0;
+        const canSeeTrace = isOfficerRole() && res.trace_id;
         openModal(
           'Grievance Submitted & Logged',
-          `<p>Your confirmed grievance has been processed through LangGraph policy gates, RAG precedent retrieval, duplicate checks, and SLA calculation.</p>
+          `<p>Your confirmed grievance has been logged, routed to the responsible team, and scheduled under municipal SLA tracking.</p>
            <div class="rounded-xl bg-indigo-50 border border-indigo-100 p-3.5 flex items-center justify-between gap-2">
              <div>
                <div class="text-[10px] font-semibold uppercase tracking-wider text-indigo-600">Grievance ID</div>
@@ -1477,11 +1485,11 @@
            <div class="space-y-1.5">
              <div><strong>Status:</strong> ${statusBadgeHtml(res.status)}</div>
              <div><strong>Department:</strong> ${escapeHtml(res.department_assigned || res.department_id || 'Pending')}</div>
-             <div><strong>Policy Decision:</strong> ${escapeHtml(res.policy_reason || res.policy_decision)}</div>
-             ${dupCount ? `<div class="rounded-lg bg-amber-50 border border-amber-200 p-2 text-amber-800"><strong>Duplicate Alert:</strong> ${dupCount} similar/related report(s) linked without merging IDs.</div>` : ''}
+             <div><strong>Routing Summary:</strong> ${escapeHtml(res.policy_reason || res.policy_decision)}</div>
+             ${dupCount ? `<div class="rounded-lg bg-amber-50 border border-amber-200 p-2 text-amber-800"><strong>Related Report Notice:</strong> ${dupCount} similar report(s) linked while keeping your ID separate.</div>` : ''}
              <div class="text-[11px] text-slate-500">${escapeHtml(res.ai_disclaimer)}</div>
            </div>`,
-          `${res.trace_id ? `<button id="modal-trace-go" type="button" class="px-3.5 py-2 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50">Inspect AI Trace</button>` : ''}
+          `${canSeeTrace ? `<button id="modal-trace-go" type="button" class="px-3.5 py-2 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50">Inspect AI Trace</button>` : ''}
            <button id="modal-track-go" type="button" class="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold">Track Ticket &rarr;</button>`
         );
         const traceGo = document.getElementById('modal-trace-go');
@@ -1501,18 +1509,81 @@
     });
 
     // ==================== REAL VOICE INTAKE (/api/intake/voice) ====================
-    async function sendVoicePayload({ audioBase64 = null, filename = 'voice_note.webm', mimeType = 'audio/webm', transcriptOverride = null }) {
+    let liveSpeechText = '';
+    let activeRecognition = null;
+
+    async function blobToWavBase64(blob) {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      const OfflineCtx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+      if (!AudioCtx || !OfflineCtx) {
+        return new Promise((resolve) => {
+          const reader = new FileReader();
+          reader.onloadend = () => resolve({
+            base64: String(reader.result || '').split(',')[1] || '',
+            filename: 'mic_recording.webm',
+            mimeType: String(blob.type || 'audio/webm').split(';')[0].trim()
+          });
+          reader.readAsDataURL(blob);
+        });
+      }
+      const ctx = new AudioCtx();
+      try {
+        const arrBuf = await blob.arrayBuffer();
+        const decoded = await ctx.decodeAudioData(arrBuf.slice(0));
+        const targetRate = 16000;
+        const targetLen = Math.max(1, Math.ceil(decoded.duration * targetRate));
+        const offline = new OfflineCtx(1, targetLen, targetRate);
+        const src = offline.createBufferSource();
+        src.buffer = decoded;
+        src.connect(offline.destination);
+        src.start(0);
+        const rendered = await offline.startRendering();
+        const samples = rendered.getChannelData(0);
+        const wavLen = 44 + samples.length * 2;
+        const view = new DataView(new ArrayBuffer(wavLen));
+        const writeStr = (off, str) => { for (let i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i)); };
+        writeStr(0, 'RIFF');
+        view.setUint32(4, 36 + samples.length * 2, true);
+        writeStr(8, 'WAVE');
+        writeStr(12, 'fmt ');
+        view.setUint32(16, 16, true);
+        view.setUint16(20, 1, true);
+        view.setUint16(22, 1, true);
+        view.setUint32(24, targetRate, true);
+        view.setUint32(28, targetRate * 2, true);
+        view.setUint16(32, 2, true);
+        view.setUint16(34, 16, true);
+        writeStr(36, 'data');
+        view.setUint32(40, samples.length * 2, true);
+        let offset = 44;
+        for (let i = 0; i < samples.length; i++) {
+          const s = Math.max(-1, Math.min(1, samples[i]));
+          view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+          offset += 2;
+        }
+        const bytes = new Uint8Array(view.buffer);
+        let bin = '';
+        for (let i = 0; i < bytes.length; i += 8192) {
+          bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+        }
+        return { base64: btoa(bin), filename: 'mic_recording.wav', mimeType: 'audio/wav' };
+      } finally {
+        ctx.close().catch(() => {});
+      }
+    }
+
+    async function sendVoicePayload({ audioBase64 = null, filename = 'voice_note.wav', mimeType = 'audio/wav', transcriptOverride = null, browserFallbackText = '' }) {
       if (!backendOnline) {
-        issueInput.value = transcriptOverride || "Streetlight poles are dark along Taroda Naka Road in Nanded, creating a night safety risk.";
+        issueInput.value = transcriptOverride || browserFallbackText || "Streetlight poles are dark along Taroda Naka Road in Nanded, creating a night safety risk.";
         renderDraftOrLocalPreview(null);
-        showToast('Offline preview voice sample inserted.');
+        showToast('Offline voice sample inserted.');
         return;
       }
-      const cleanMime = String(mimeType || 'audio/webm').split(';')[0].trim() || 'audio/webm';
+      const cleanMime = String(mimeType || 'audio/wav').split(';')[0].trim() || 'audio/wav';
       const label = document.getElementById('voice-label');
       label.textContent = 'Transcribing...';
       try {
-        const res = await apiFetch('/api/intake/voice', {
+        let res = await apiFetch('/api/intake/voice', {
           method: 'POST',
           body: JSON.stringify({
             audio_base64: audioBase64,
@@ -1525,11 +1596,31 @@
             citizen_id: demoActor || 'demo-citizen'
           })
         });
+        if (res.transcription_mode === 'mock_voice_transcriber' && browserFallbackText && !transcriptOverride) {
+          res = await apiFetch('/api/intake/voice', {
+            method: 'POST',
+            body: JSON.stringify({
+              audio_filename: filename,
+              mime_type: cleanMime,
+              transcript_override: browserFallbackText,
+              language: currentLang,
+              taluka_hint: locationSelect.value || 'Nanded',
+              locality_hint: localityInput.value.trim() || null,
+              citizen_id: demoActor || 'demo-citizen'
+            })
+          });
+        }
         issueInput.value = res.transcribed_text || res.original_text;
         openDraftConfirmation(res);
-        showToast(`Voice transcribed (${res.transcription_mode})`);
+        showToast('Voice transcribed and draft ready for your confirmation.');
       } catch (err) {
-        showToast(`Voice STT failed: ${err.message}`);
+        if (browserFallbackText && !transcriptOverride) {
+          issueInput.value = browserFallbackText;
+          renderDraftOrLocalPreview(null);
+          showToast('Captured voice transcript via browser speech recognition.');
+        } else {
+          showToast(`Voice capture error: ${err.message}`);
+        }
       } finally {
         label.textContent = 'Voice input';
       }
@@ -1538,46 +1629,103 @@
     document.getElementById('voice-btn').addEventListener('click', async () => {
       const label = document.getElementById('voice-label');
       if (isRecording && mediaRecorder) {
-        mediaRecorder.stop();
         isRecording = false;
-        label.textContent = 'Voice input';
+        label.textContent = 'Processing...';
+        if (activeRecognition) {
+          try { activeRecognition.stop(); } catch (e) {}
+        }
+        try { mediaRecorder.stop(); } catch (e) { label.textContent = 'Voice input'; }
         return;
       }
+
+      let micErrorHint = '';
       if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia && typeof MediaRecorder !== 'undefined') {
         try {
           const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
           recordedChunks = [];
+          liveSpeechText = '';
+
+          const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+          if (SpeechRec) {
+            try {
+              activeRecognition = new SpeechRec();
+              activeRecognition.lang = currentLang === 'mr' ? 'mr-IN' : (currentLang === 'hi' ? 'hi-IN' : 'en-IN');
+              activeRecognition.continuous = true;
+              activeRecognition.interimResults = false;
+              activeRecognition.onresult = (evt) => {
+                let txt = '';
+                for (let i = 0; i < evt.results.length; i++) {
+                  txt += evt.results[i][0].transcript + ' ';
+                }
+                liveSpeechText = txt.trim();
+              };
+              activeRecognition.start();
+            } catch (e) { activeRecognition = null; }
+          }
+
           mediaRecorder = new MediaRecorder(stream);
           mediaRecorder.ondataavailable = (e) => { if (e.data.size > 0) recordedChunks.push(e.data); };
-          mediaRecorder.onstop = () => {
+          mediaRecorder.onstop = async () => {
             stream.getTracks().forEach(t => t.stop());
+            const capturedSpeech = liveSpeechText;
+            activeRecognition = null;
             const blob = new Blob(recordedChunks, { type: mediaRecorder.mimeType || 'audio/webm' });
-            const reader = new FileReader();
-            reader.onloadend = () => {
-              const b64 = String(reader.result || '').split(',')[1] || '';
-              sendVoicePayload({ audioBase64: b64, filename: 'mic_recording.webm', mimeType: blob.type || 'audio/webm' });
-            };
-            reader.readAsDataURL(blob);
+            if (blob.size < 256 && capturedSpeech) {
+              sendVoicePayload({ transcriptOverride: capturedSpeech, filename: 'speech.wav' });
+              return;
+            }
+            try {
+              const wav = await blobToWavBase64(blob);
+              await sendVoicePayload({
+                audioBase64: wav.base64,
+                filename: wav.filename,
+                mimeType: wav.mimeType,
+                browserFallbackText: capturedSpeech
+              });
+            } catch (convErr) {
+              const reader = new FileReader();
+              reader.onloadend = () => {
+                const b64 = String(reader.result || '').split(',')[1] || '';
+                sendVoicePayload({
+                  audioBase64: b64,
+                  filename: 'mic_recording.webm',
+                  mimeType: blob.type || 'audio/webm',
+                  browserFallbackText: capturedSpeech
+                });
+              };
+              reader.readAsDataURL(blob);
+            }
           };
           mediaRecorder.start();
           isRecording = true;
-          label.textContent = 'Stop recording...';
-          showToast('Recording audio — click Voice input again to stop & transcribe.');
+          label.textContent = 'Stop recording';
+          showToast('Listening... Speak now, then click Stop recording.');
           return;
         } catch (err) {
-          // Fall through to voice transcript modal if mic permission unavailable
+          if (err && err.name === 'NotAllowedError') {
+            micErrorHint = 'Microphone permission was denied in your browser. Allow mic access in the address bar or enter/dictate text below.';
+          } else if (err && err.name === 'NotFoundError') {
+            micErrorHint = 'No microphone device was detected on this computer. You can upload an audio clip or type your complaint below.';
+          } else if (err && err.name === 'NotReadableError') {
+            micErrorHint = 'Your microphone is currently busy in another app. Close the other app or upload an audio clip.';
+          } else {
+            micErrorHint = `Browser microphone unavailable (${err?.message || 'permission/device issue'}).`;
+          }
         }
+      } else {
+        micErrorHint = 'Live microphone recording is not supported in this browser tab (requires localhost/HTTPS).';
       }
+
       openModal(
-        'Voice Intake (Sarvam / Gemini STT)',
-        `<p>Microphone capture is unavailable in this browser context. Paste spoken complaint text or upload an audio file to test <code>POST /api/intake/voice</code> directly:</p>
-         <textarea id="voice-override-input" rows="3" class="w-full rounded-lg border border-slate-200 p-2.5 text-xs text-slate-800" placeholder="Type or dictate sample voice transcript...">माझ्या परिसरात गटाराचे पाणी रस्त्यावर येत आहे, कृपया तातडीने साफसफाई करावी.</textarea>`,
-        `<button id="voice-override-send" type="button" class="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold">Transcribe &amp; Create Draft</button>`
+        'Voice Grievance Input',
+        `<p class="text-slate-600">${escapeHtml(micErrorHint)}</p>
+         <textarea id="voice-override-input" rows="3" class="w-full rounded-lg border border-slate-200 p-2.5 text-xs text-slate-800" placeholder="Speak via Windows Win+H or paste voice transcript...">माझ्या परिसरात गटाराचे पाणी रस्त्यावर येत आहे, कृपया तातडीने साफसफाई करावी.</textarea>`,
+        `<button id="voice-override-send" type="button" class="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold">Create Draft from Transcript</button>`
       );
       document.getElementById('voice-override-send').addEventListener('click', () => {
         const txt = document.getElementById('voice-override-input').value.trim();
         closeModal();
-        if (txt.length >= 3) sendVoicePayload({ transcriptOverride: txt, filename: 'demo_voice.wav' });
+        if (txt.length >= 3) sendVoicePayload({ transcriptOverride: txt, filename: 'voice_transcript.wav' });
       });
     });
 
@@ -1641,7 +1789,10 @@
 
       const container = document.getElementById('track-ticket-details');
       if (!selectedTicketId) {
-        container.innerHTML = `<div class="card-surface p-8 text-center text-xs text-slate-500">Enter a grievance ID above or submit a new grievance to inspect status, RAG evidence, SLA risk, and AI trace.</div>`;
+        container.innerHTML = `<div class="card-surface p-8 text-center space-y-2">
+          <div class="text-sm font-semibold text-slate-900">No active ticket selected yet</div>
+          <p class="text-xs text-slate-500">Submit a new grievance in <strong>Submit Grievance</strong> or enter your <code>GRV-...</code> ticket ID above to view status and updates.</p>
+        </div>`;
         return;
       }
 
@@ -1726,6 +1877,9 @@
         const title = u.action ? String(u.action).replace(/_/g, ' ') : 'Event';
         const desc = u.output_summary || u.summary || '';
         const time = formatShortDate(u.timestamp);
+        const actorLabel = isOfficerRole()
+          ? (u.actor_name || actorType)
+          : (isOfficer ? 'Municipal Officer' : (actorType === 'CITIZEN' ? 'Citizen' : 'Triage System'));
         return `
           <div class="relative flex items-start justify-between gap-4 pb-6 last:pb-0">
             ${idx < arr.length - 1 ? '<div class="absolute left-4 top-9 bottom-0 w-px bg-slate-200"></div>' : ''}
@@ -1735,15 +1889,15 @@
                 <div class="text-xs font-semibold text-slate-900">${escapeHtml(title)}</div>
                 <div class="text-xs text-slate-600 mt-0.5">${escapeHtml(desc)}</div>
                 <div class="flex flex-wrap gap-1.5 mt-1.5">
-                  <span class="px-2 py-0.5 rounded bg-slate-100 text-[10px] font-medium text-slate-600">${escapeHtml(u.actor_name || actorType)}</span>
-                  ${u.model_name ? `<span class="px-2 py-0.5 rounded bg-indigo-50 text-[10px] font-mono text-indigo-600">${escapeHtml(u.model_name)}</span>` : ''}
-                  ${u.policy_result ? `<span class="px-2 py-0.5 rounded bg-slate-100 text-[10px] font-medium text-slate-600">${escapeHtml(u.policy_result)}</span>` : ''}
+                  <span class="px-2 py-0.5 rounded bg-slate-100 text-[10px] font-medium text-slate-600">${escapeHtml(actorLabel)}</span>
+                  ${isOfficerRole() && u.model_name ? `<span class="px-2 py-0.5 rounded bg-indigo-50 text-[10px] font-mono text-indigo-600">${escapeHtml(u.model_name)}</span>` : ''}
+                  ${isOfficerRole() && u.policy_result ? `<span class="px-2 py-0.5 rounded bg-slate-100 text-[10px] font-medium text-slate-600">${escapeHtml(u.policy_result)}</span>` : ''}
                 </div>
               </div>
             </div>
             <div class="text-[11px] text-slate-500 whitespace-nowrap">${escapeHtml(time)}</div>
           </div>`;
-      }).join('') || `<div class="text-xs text-slate-500">No audit events recorded yet.</div>`;
+      }).join('') || `<div class="text-xs text-slate-500">No updates recorded yet.</div>`;
 
       const ragCases = Array.isArray(ticket.retrieved_cases) ? ticket.retrieved_cases : [];
       const ragHtml = ragCases.length
@@ -1777,7 +1931,7 @@
           <div class="flex flex-wrap items-center gap-2">
             ${statusBadgeHtml(ticket.status)}
             ${slaBadgeHtml(ticket.sla_risk, remText)}
-            <button id="track-trace-btn" type="button" class="px-3 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 text-xs font-semibold hover:bg-indigo-100 transition">Inspect AI Trace</button>
+            ${isOfficerRole() ? `<button id="track-trace-btn" type="button" class="px-3 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 text-xs font-semibold hover:bg-indigo-100 transition">Inspect AI Trace</button>` : ''}
             <button id="track-dispute-btn" type="button" class="px-3 py-1.5 rounded-lg border border-rose-200 bg-white text-rose-700 text-xs font-semibold hover:bg-rose-50 transition">Dispute / Escalate</button>
           </div>
         </div>
@@ -1816,12 +1970,12 @@
           <div class="text-[11px] text-slate-500">Demo SLA recommendation from category_master; not verified government performance.</div>
         </div>
 
-        <!-- Supporting RAG Precedents -->
+        <!-- Supporting Similar Cases -->
         <div class="card-surface p-6 space-y-4">
           <div class="flex items-center justify-between gap-2">
             <div>
-              <div class="text-[10px] font-semibold uppercase tracking-widest text-slate-500">RAG Evidence Retrieval</div>
-              <h3 class="text-base font-semibold text-slate-900 mt-0.5">Supporting Historical Precedents</h3>
+              <div class="text-[10px] font-semibold uppercase tracking-widest text-slate-500">${isOfficerRole() ? 'RAG Evidence Retrieval' : 'Reference Context'}</div>
+              <h3 class="text-base font-semibold text-slate-900 mt-0.5">${isOfficerRole() ? 'Supporting Historical Precedents' : 'Similar Past Municipal Cases'}</h3>
             </div>
             <span class="px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 text-[10px] font-semibold">Supporting evidence only &middot; Not a final decision</span>
           </div>
@@ -1832,7 +1986,7 @@
         <div class="card-surface p-6 space-y-6">
           <div class="flex items-start justify-between gap-4">
             <div>
-              <div class="text-[10px] font-semibold uppercase tracking-widest text-slate-500">Immutable Audit Trail</div>
+              <div class="text-[10px] font-semibold uppercase tracking-widest text-slate-500">${isOfficerRole() ? 'Immutable Audit Trail' : 'Clear Record'}</div>
               <h3 class="text-base font-semibold text-slate-900 mt-0.5">Activity &amp; updates</h3>
             </div>
             <span class="text-xs font-medium text-slate-500">${auditEvents.length || (statusInfo?.timeline?.length || 0)} event(s)</span>
@@ -1845,7 +1999,8 @@
         copyText(ticket.grievance_id);
         showToast(`Copied ${ticket.grievance_id}`);
       });
-      document.getElementById('track-trace-btn').addEventListener('click', () => openTraceModal(ticket.grievance_id));
+      const trackTraceBtn = document.getElementById('track-trace-btn');
+      if (trackTraceBtn) trackTraceBtn.addEventListener('click', () => openTraceModal(ticket.grievance_id));
       document.getElementById('track-dispute-btn').addEventListener('click', () => openDisputeModal(ticket.grievance_id));
     }
 
@@ -1874,6 +2029,10 @@
     }
 
     async function openTraceModal(traceOrGrievanceId) {
+      if (!isOfficerRole()) {
+        showToast('Execution traces are restricted to Officer / Admin view.');
+        return;
+      }
       if (!backendOnline) {
         showToast('Start FastAPI backend to inspect live traces.');
         return;
@@ -2337,8 +2496,10 @@
             `).join('')
           : `<div class="text-xs text-slate-500">No simulated notifications logged yet.</div>`);
 
-      document.getElementById('traces-list').innerHTML = tracesData.length
-        ? tracesData.slice(0, 10).map(tr => `
+      document.getElementById('traces-list').innerHTML = !isOfficer
+        ? `<div class="text-xs text-slate-500">Switch to Officer view to inspect execution traces.</div>`
+        : (tracesData.length
+          ? tracesData.slice(0, 10).map(tr => `
             <div class="rounded-xl border border-slate-200 p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
               <div>
                 <div class="font-semibold text-slate-900">${escapeHtml(tr.grievance_id)} <span class="font-mono text-indigo-600 ml-1">${escapeHtml(tr.trace_id)}</span></div>
@@ -2347,7 +2508,7 @@
               <button type="button" data-trace-gid="${escapeHtml(tr.trace_id)}" class="trace-open-btn px-3 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 font-semibold hover:bg-indigo-100 transition">View Spans</button>
             </div>
           `).join('')
-        : `<div class="text-xs text-slate-500">No AI execution traces captured yet.</div>`;
+          : `<div class="text-xs text-slate-500">No AI execution traces captured yet.</div>`);
 
       document.querySelectorAll('.trace-open-btn').forEach(btn => {
         btn.addEventListener('click', () => openTraceModal(btn.dataset.traceGid));
@@ -2392,8 +2553,8 @@
           ` : `<div class="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg p-2.5">Switch to <strong>Officer</strong> role to modify status, reassign department, or issue a simulated work order.</div>`}
         </div>`,
         `<button id="admin-view-track-btn" type="button" class="px-3.5 py-2 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50">Track &amp; Evidence</button>
-         <button id="admin-view-trace-btn" type="button" class="px-3.5 py-2 rounded-xl border border-indigo-200 bg-indigo-50 text-xs font-semibold text-indigo-700 hover:bg-indigo-100">AI Trace</button>
          ${isOfficer ? `
+           <button id="admin-view-trace-btn" type="button" class="px-3.5 py-2 rounded-xl border border-indigo-200 bg-indigo-50 text-xs font-semibold text-indigo-700 hover:bg-indigo-100">AI Trace</button>
            <button id="admin-wo-btn" type="button" class="px-3.5 py-2 rounded-xl border border-sky-200 bg-sky-50 text-xs font-semibold text-sky-700 hover:bg-sky-100">Issue Work Order</button>
            <button id="admin-save-btn" type="button" class="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold">Save Changes</button>
          ` : ''}`
@@ -2405,7 +2566,8 @@
         closeModal();
         switchTab('track');
       });
-      document.getElementById('admin-view-trace-btn').addEventListener('click', () => openTraceModal(t.grievance_id));
+      const adminTraceBtn = document.getElementById('admin-view-trace-btn');
+      if (adminTraceBtn) adminTraceBtn.addEventListener('click', () => openTraceModal(t.grievance_id));
 
       const woBtn = document.getElementById('admin-wo-btn');
       if (woBtn) {
@@ -2521,6 +2683,10 @@
       if (badge) {
         badge.textContent = demoRole === 'citizen' ? 'CS' : (demoRole === 'admin' ? 'AD' : 'OF');
       }
+      const statusTxt = document.getElementById('api-status-text');
+      if (statusTxt && backendOnline) {
+        statusTxt.textContent = isOfficerRole() ? 'Live · Ops Ready' : 'Portal Online';
+      }
     }
 
     document.getElementById('role-select').addEventListener('change', (e) => setDemoRole(e.target.value));
@@ -2545,15 +2711,26 @@
 
     function openSupportModal() {
       const counts = systemHealth?.checks?.db?.seeded_counts;
+      if (!isOfficerRole()) {
+        openModal(
+          'Civic Support Desk & Privacy',
+          `<p><strong>Municipal Help Desk:</strong> Available Monday&ndash;Saturday, 8:00 AM&ndash;6:00 PM at <strong>1800-000-0311 (Demo)</strong> for assisted grievance filing and ticket updates.</p>
+           <p><strong>Privacy Safeguard:</strong> Confidential or sensitive reports are automatically protected and masked from public views, and reviewed strictly by an authorized municipal officer.</p>
+           <div class="rounded-xl bg-slate-50 border border-slate-200 p-3 text-xs text-slate-600">
+             <strong>Portal Status:</strong> ${backendOnline ? 'Online &amp; Ready' : 'Offline Preview Mode'}
+           </div>`
+        );
+        return;
+      }
       openModal(
-        'Sutra System, Backend Health & Support',
+        'Officer System Diagnostics & Support',
         `<p><strong>Synthetic Prototype Notice:</strong> All grievance datasets, department contacts, notifications, and work orders are synthetic demonstration artifacts.</p>
          <div class="rounded-xl bg-slate-50 border border-slate-200 p-3 space-y-1.5 text-xs">
-           <div><strong>Backend Status:</strong> ${backendOnline ? 'Connected' : 'Offline Preview'} &middot; LLM: <code>${escapeHtml(systemHealth?.checks?.llm_provider?.provider || 'offline')}</code> &middot; Voice STT: <code>${escapeHtml(systemHealth?.checks?.voice_stt?.provider || 'offline')}</code></div>
+           <div><strong>Backend Status:</strong> ${backendOnline ? 'Connected' : 'Offline Preview'} &middot; LLM: <code>${escapeHtml(systemHealth?.checks?.llm_provider?.provider || 'offline')}</code> &middot; Voice STT: <code>${escapeHtml(systemHealth?.checks?.voice_stt?.provider || 'offline')}</code> &middot; Tracing: <code>${escapeHtml(systemHealth?.checks?.langfuse?.mode || 'local')}</code></div>
            ${counts ? `<div><strong>Seeded Nanded Catalog:</strong> ${counts.categories} Categories, ${counts.departments} Departments, ${counts.history_records} Historical Cases, ${counts.active_grievances} Active</div>` : ''}
          </div>
          <div>
-           <label for="api-base-input" class="block text-[10px] font-semibold uppercase tracking-wider text-slate-500 mb-1">FastAPI Base URL (empty = same origin)</label>
+           <label for="api-base-input" class="block text-[10px] font-semibold uppercase tracking-wider text-slate-500 mb-1">API Base URL (empty = same origin)</label>
            <div class="flex gap-2">
              <input id="api-base-input" type="text" value="${escapeHtml(apiBase)}" placeholder="http://127.0.0.1:8000" class="flex-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs text-slate-800" />
              <button id="save-api-base-btn" type="button" class="px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-semibold">Reconnect</button>
@@ -2638,7 +2815,22 @@
         "Tickets by category": "प्रकारानुसार तक्रारी",
         "Urgency distribution": "तातडीचे वर्गीकरण",
         "Grievance queue": "तक्रार रांग",
-        "Officer Review Queue": "अधिकारी पुनरावलोकन रांग"
+        "Officer Review Queue": "अधिकारी पुनरावलोकन रांग",
+        "Portal Online": "पोर्टल ऑनलाइन",
+        "Live Estimate": "थेट अंदाज",
+        "Verified Draft": "पडताळलेला मसुदा",
+        "Step 2 · Mandatory Citizen Confirmation": "पायरी २ · नागरिक पुष्टीकरण आवश्यक",
+        "Review & edit AI summary before saving": "सबमिट करण्यापूर्वी AI सारांश तपासा व बदला",
+        "Structured AI Summary (editable)": "AI सारांश (संपादनयोग्य)",
+        "Category": "प्रवर्ग",
+        "Urgency": "तातडी",
+        "Re-analyze text": "पुन्हा विश्लेषण करा",
+        "Dispute / Escalate": "तक्रार / पुनरावलोकन",
+        "Resolution timeline": "निवारण वेळापत्रक",
+        "Activity & updates": "कार्यवाही व अपडेट्स",
+        "Similar Past Municipal Cases": "मागील समान तक्रारी (संदर्भ)",
+        "Submitted & Drafted": "नोंदवलेला अर्ज",
+        "Resolved": "निवारण पूर्ण"
       },
       hi: {
         "Municipal Services Portal": "नगर निगम सेवा पोर्टल",
@@ -2683,7 +2875,22 @@
         "Tickets by category": "श्रेणी के अनुसार टिकट",
         "Urgency distribution": "तात्कालिकता वितरण",
         "Grievance queue": "शिकायत कतार",
-        "Officer Review Queue": "अधिकारी समीक्षा कतार"
+        "Officer Review Queue": "अधिकारी समीक्षा कतार",
+        "Portal Online": "पोर्टल ऑनलाइन",
+        "Live Estimate": "लाइव अनुमान",
+        "Verified Draft": "सत्यापित ड्राफ्ट",
+        "Step 2 · Mandatory Citizen Confirmation": "चरण 2 · नागरिक पुष्टि अनिवार्य",
+        "Review & edit AI summary before saving": "दर्ज करने से पहले AI सारांश जांचें और संपादित करें",
+        "Structured AI Summary (editable)": "AI सारांश (संपादन योग्य)",
+        "Category": "श्रेणी",
+        "Urgency": "तात्कालिकता",
+        "Re-analyze text": "पुनः विश्लेषण करें",
+        "Dispute / Escalate": "विवाद / पुनरावलोकन",
+        "Resolution timeline": "समाधान समयरेखा",
+        "Activity & updates": "गतिविधि और अपडेट",
+        "Similar Past Municipal Cases": "समान पिछले मामले (संदर्भ)",
+        "Submitted & Drafted": "दर्ज और ड्राफ्ट",
+        "Resolved": "समाधान पूर्ण"
       }
     };
 
