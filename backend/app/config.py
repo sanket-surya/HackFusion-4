@@ -5,7 +5,7 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -64,6 +64,13 @@ class Settings(BaseSettings):
     sensitive_classifier_enabled: bool = True
     sensitive_classifier_threshold: float | None = Field(default=None, ge=0.05, le=0.95)
     sensitive_classifier_path: str = "backend/app/ml/artifacts/sensitive_classifier.joblib"
+
+    @field_validator("sensitive_classifier_threshold", mode="before")
+    @classmethod
+    def _empty_threshold_to_none(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     embedding_dim: int = Field(default=384, ge=64, le=1536)
 
