@@ -48,46 +48,42 @@ class _DummyResponse:
         return self._payload
 
 
-def test_qwen_primary_and_hallucinated_category_failover_to_gemini(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_groq_qwen_only_intake_single_retry_and_failure_routes_to_human_review(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    db_path = tmp_path / "qwen_gem.db"
+    db_path = tmp_path / "groq_qwen.db"
+    secret_key = "gsk_test_never_expose_secret_123456"  # noqa: S105
     cfg = Settings(
         database_url=f"sqlite:///{db_path.as_posix()}",
         local_data_dir=str(tmp_path),
         llm_provider="auto",
-        qwen_api_key="fake-qwen-key",
-        qwen_base_url="https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
-        qwen_model="qwen-plus",
+        qwen_api_key=secret_key,
         google_api_key="fake-gem-key",
     )
     assert cfg.active_llm_mode == "qwen"
+    assert cfg.qwen_base_url == "https://api.groq.com/openai/v1"
+    assert cfg.qwen_model == "qwen/qwen3.8-27b"
     assert _build_provider_chain(cfg, "qwen") == [
-        ("qwen", "qwen-plus"),
-        ("gemini", cfg.gemini_model),
+        ("qwen", "qwen/qwen3.8-27b"),
     ]
 
     init_db(cfg)
     factory = get_session_factory(cfg)
     qwen_kwargs: dict[str, Any] = {}
-    gemini_kwargs: dict[str, Any] = {}
+    gemini_called = False
+    invoke_calls = 0
     qwen_category_to_return = "C001"
 
     class _FakeStructured:
-        def __init__(self, category_id: str, tokens_key: str) -> None:
-            self.category_id = category_id
-            self.tokens_key = tokens_key
-
         def invoke(self, _msgs: Any) -> dict[str, Any]:
-            usage = (
-                {"input_tokens": 50, "output_tokens": 20}
-                if self.tokens_key == "input_tokens"
-                else {"prompt_tokens": 45, "completion_tokens": 25}
-            )
+            nonlocal invoke_calls
+            invoke_calls += 1
+            if qwen_category_to_return == "RAISE_SECRET":
+                raise RuntimeError(f"Groq auth error with {secret_key}")
             return {
                 "parsed": IntakeExtractionOutput(
                     description="Large pothole on main road near Pathrad.",
-                    category_id=self.category_id,
+                    category_id=qwen_category_to_return,
                     subcategory="Potholes",
                     taluka="Himayatnagar",
                     locality="Pathrad",
@@ -99,7 +95,9 @@ def test_qwen_primary_and_hallucinated_category_failover_to_gemini(
                     confidence=0.93,
                     concise_rationale="Matched pothole category.",
                 ),
-                "raw": type("RawMsg", (), {"usage_metadata": usage})(),
+                "raw": type(
+                    "RawMsg", (), {"usage_metadata": {"prompt_tokens": 45, "completion_tokens": 25}}
+                )(),
             }
 
     class _FakeChatOpenAI:
@@ -107,14 +105,12 @@ def test_qwen_primary_and_hallucinated_category_failover_to_gemini(
             qwen_kwargs.update(kwargs)
 
         def with_structured_output(self, *_args: Any, **_kwargs: Any) -> _FakeStructured:
-            return _FakeStructured(qwen_category_to_return, "prompt_tokens")
+            return _FakeStructured()
 
     class _FakeChatGemini:
-        def __init__(self, **kwargs: Any) -> None:
-            gemini_kwargs.update(kwargs)
-
-        def with_structured_output(self, *_args: Any, **_kwargs: Any) -> _FakeStructured:
-            return _FakeStructured("C001", "input_tokens")
+        def __init__(self, **_kwargs: Any) -> None:
+            nonlocal gemini_called
+            gemini_called = True
 
     import langchain_google_genai
     import langchain_openai
@@ -133,28 +129,105 @@ def test_qwen_primary_and_hallucinated_category_failover_to_gemini(
             complaint_text="Big pothole near Pathrad road.",
             settings=cfg,
         )
-        assert qwen_kwargs["base_url"] == "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
-        assert qwen_kwargs["model"] == "qwen-plus"
+        assert qwen_kwargs["base_url"] == "https://api.groq.com/openai/v1"
+        assert qwen_kwargs["model"] == "qwen/qwen3.8-27b"
         assert qwen_kwargs["max_retries"] == 0
+        assert invoke_calls == 1
         assert meta.llm_mode == "qwen"
         assert meta.prompt_tokens == 45
         assert meta.completion_tokens == 25
         assert out.category_id == "C001"
+        assert gemini_called is False
 
-        # Hallucinated category_id from Qwen must fail over to Gemini (not short-circuit to mock)
-        qwen_category_to_return = "C999"
-        out2, meta2 = run_structured_intake(
-            session,
-            complaint_text="Big pothole near Pathrad road.",
-            settings=cfg,
-        )
-        assert meta2.llm_mode == "gemini"
-        assert out2.category_id == "C001"
-        assert gemini_kwargs["max_retries"] == 0
+        # Failure (after at most 1 controlled retry) preserves complaint, masks API key in logs,
+        # and does NOT fall over to Gemini or high-confidence auto-routing
+        invoke_calls = 0
+        qwen_category_to_return = "RAISE_SECRET"
+        with caplog.at_level("WARNING"):
+            out2, meta2 = run_structured_intake(
+                session,
+                complaint_text="Water pipe burst at Station Road Nanded.",
+                settings=cfg,
+            )
+        assert invoke_calls == 2  # 1 initial + at most 1 controlled retry
+        assert gemini_called is False
+        assert meta2.llm_mode == "qwen_failure_human_review"
+        assert out2.description == "Water pipe burst at Station Road Nanded."
+        assert out2.category_id is None
+        assert out2.confidence is None
+        assert out2.missing_information
+        assert secret_key not in caplog.text
         assert qwen_breaker.failure_count >= 1
 
     qwen_breaker.reset()
     gem_breaker.reset()
+
+
+def test_groq_qwen_failure_in_langgraph_routes_to_human_review_and_blocks_work_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "groq_fail_workflow.db"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_path.as_posix()}")
+    monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("LLM_PROVIDER", "auto")
+    monkeypatch.setenv("QWEN_API_KEY", "gsk_fake_workflow_key_999")
+    monkeypatch.setenv("QWEN_BASE_URL", "https://api.groq.com/openai/v1")
+    monkeypatch.setenv("QWEN_MODEL", "qwen/qwen3.8-27b")
+    monkeypatch.setenv("DEMO_AUTH_ENABLED", "true")
+    get_settings.cache_clear()
+
+    class _FailingChatOpenAI:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        def with_structured_output(self, *_args: Any, **_kwargs: Any) -> Any:
+            return self
+
+        def invoke(self, _msgs: Any) -> Any:
+            raise TimeoutError("Groq request timed out")
+
+    import langchain_openai
+
+    monkeypatch.setattr(langchain_openai, "ChatOpenAI", _FailingChatOpenAI)
+    get_circuit_breaker("qwen").reset()
+
+    try:
+        with TestClient(create_app()) as client:
+            draft_resp = client.post(
+                "/api/intake/draft",
+                json={
+                    "complaint_text": "Streetlight poles are dark along Vazirabad Road in Nanded."
+                },
+            )
+            assert draft_resp.status_code == 200
+            draft = draft_resp.json()
+            assert draft["description"] == (
+                "Streetlight poles are dark along Vazirabad Road in Nanded."
+            )
+            assert draft["llm_mode"] == "qwen_failure_human_review"
+            assert draft["confidence_level"] == "INVALID"
+            assert draft["missing_information"]
+
+            submit_resp = client.post(
+                "/api/grievances",
+                json={
+                    "thread_id": draft["thread_id"],
+                    "citizen_confirmed": True,
+                },
+            )
+            assert submit_resp.status_code == 200
+            submitted = submit_resp.json()
+            assert submitted["status"] == "HUMAN_REVIEW_REQUIRED"
+            assert submitted["policy_decision"] == "HUMAN_REVIEW_REQUIRED"
+            assert submitted["human_review_required"] is True
+            assert submitted["work_order_created"] is False
+            assert (
+                submitted["description"]
+                == "Streetlight poles are dark along Vazirabad Road in Nanded."
+            )
+    finally:
+        get_circuit_breaker("qwen").reset()
+        get_settings.cache_clear()
 
 
 def test_sarvam_voice_stt_primary_and_failover(monkeypatch: pytest.MonkeyPatch) -> None:

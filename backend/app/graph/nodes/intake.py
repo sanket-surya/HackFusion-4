@@ -349,7 +349,19 @@ def citizen_confirmation_node(
     has_explicit_category = bool(
         isinstance(resume_data, dict) and resume_data.get("category_id")
     )
-    if edited_desc and edited_desc != prev_description and not has_explicit_category:
+    skip_llm_recheck = {
+        "qwen",
+        "gemini",
+        "qwen_failure_human_review",
+        "gemini_failure_human_review",
+    }
+    if (
+        edited_desc
+        and edited_desc != prev_description
+        and not has_explicit_category
+        and working_state.get("llm_mode") not in skip_llm_recheck
+        and cfg.active_llm_mode not in {"qwen", "gemini"}
+    ):
         re_input: GrievanceState = {**working_state, "original_text": edited_desc}
         reextracted = intake_node(re_input, config, session=db_session, settings=cfg)
         working_state = {

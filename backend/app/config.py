@@ -39,8 +39,8 @@ class Settings(BaseSettings):
 
     llm_provider: str = "auto"
     qwen_api_key: str = ""
-    qwen_base_url: str = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
-    qwen_model: str = "qwen-plus"
+    qwen_base_url: str = "https://api.groq.com/openai/v1"
+    qwen_model: str = "qwen/qwen3.8-27b"
     google_api_key: str = ""
     gemini_model: str = "gemini-2.5-flash"
 

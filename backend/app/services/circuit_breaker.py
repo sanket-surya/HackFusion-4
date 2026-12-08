@@ -9,6 +9,7 @@ on success the circuit resets to CLOSED.
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -21,6 +22,11 @@ _STATE_OPEN = "OPEN"
 _STATE_HALF_OPEN = "HALF_OPEN"
 
 F = TypeVar("F")
+
+
+_SECRET_PATTERN = re.compile(
+    r"(?:gsk_[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{8,}|Bearer\s+[A-Za-z0-9._-]+)"
+)
 
 
 class CircuitBreaker:
@@ -122,12 +128,13 @@ class CircuitBreaker:
 
     def _on_failure(self, exc: Exception) -> None:
         self._failure_count += 1
+        safe_exc = _SECRET_PATTERN.sub("[REDACTED_SECRET]", str(exc))
         logger.warning(
             "CircuitBreaker[%s] failure %d/%d: %s",
             self.name,
             self._failure_count,
             self.failure_threshold,
-            exc,
+            safe_exc,
         )
         if self._failure_count >= self.failure_threshold:
             if self._state != _STATE_OPEN:

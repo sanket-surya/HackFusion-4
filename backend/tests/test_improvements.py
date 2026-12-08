@@ -34,11 +34,9 @@ def test_dual_model_failover_chain_and_per_provider_breakers() -> None:
     )
     assert _build_provider_chain(cfg, "gemini") == [
         ("gemini", cfg.gemini_model),
-        ("qwen", cfg.qwen_model),
     ]
     assert _build_provider_chain(cfg, "qwen") == [
         ("qwen", cfg.qwen_model),
-        ("gemini", cfg.gemini_model),
     ]
 
     breaker = CircuitBreaker(failure_threshold=3, recovery_timeout_s=60.0, name="test-llm")

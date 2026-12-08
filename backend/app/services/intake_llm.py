@@ -386,6 +386,80 @@ def _detect_sentiment_and_scope(text: str, *, sensitive: bool) -> tuple[str, str
     return "CONCERNED", "INDIVIDUAL"
 
 
+_SECRET_PATTERN = re.compile(
+    r"(?:gsk_[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{8,}|Bearer\s+[A-Za-z0-9._-]+)"
+)
+
+
+def _redact_secrets(text: str, settings: Settings | None = None) -> str:
+    """Scrub API keys and bearer tokens so secrets are never exposed or logged."""
+    masked = _SECRET_PATTERN.sub("[REDACTED_SECRET]", str(text))
+    if settings is not None:
+        for secret in (
+            settings.qwen_api_key.strip(),
+            settings.google_api_key.strip(),
+            settings.sarvam_api_key.strip(),
+        ):
+            if secret:
+                masked = masked.replace(secret, "[REDACTED_SECRET]")
+    return masked
+
+
+def _preserved_failure_extract(
+    session: Session,
+    *,
+    complaint_text: str,
+    classification_text: str | None = None,
+    location_hint: str | None,
+    taluka_hint: str | None,
+    locality_hint: str | None,
+    provider_mode: str,
+    model_name: str,
+    settings: Settings | None = None,
+) -> tuple[IntakeExtractionOutput, IntakeMetadata]:
+    """Preserve original complaint and route to clarification/human review on LLM failure."""
+    cfg = settings or get_settings()
+    location_map = _known_locations(session, settings=cfg)
+    match_text = classification_text or complaint_text
+    taluka, locality, location = _extract_location(
+        match_text, location_map, location_hint, taluka_hint, locality_hint
+    )
+    preserved = complaint_text.strip()
+    if len(preserved) > 2000:
+        preserved = preserved[:1997] + "..."
+    missing = [
+        f"clarification or manual category review ({provider_mode} model unavailable)"
+    ]
+    if not location:
+        missing.append("location (taluka or locality)")
+    sentiment, affected_scope = _detect_sentiment_and_scope(complaint_text, sensitive=False)
+    output = IntakeExtractionOutput(
+        description=preserved,
+        category_id=None,
+        subcategory=None,
+        taluka=taluka,
+        locality=locality,
+        location=location,
+        urgency="HIGH" if sentiment == "URGENT" else "MEDIUM",
+        sentiment=sentiment,  # type: ignore[arg-type]
+        affected_scope=affected_scope,  # type: ignore[arg-type]
+        missing_information=missing,
+        confidence=None,
+        concise_rationale=(
+            f"Preserved original complaint; {provider_mode} intake call failed after controlled "
+            "retry and was routed to clarification or human review."
+        ),
+    )
+    meta = IntakeMetadata(
+        llm_mode=f"{provider_mode}_failure_human_review",
+        model_name=model_name,
+        prompt_tokens=0,
+        completion_tokens=0,
+        total_tokens=0,
+    )
+    return output, meta
+
+
 def _fallback_extract(
     session: Session,
     *,
@@ -520,7 +594,18 @@ def run_structured_intake(
             for c in categories
         )
         base_prompt = _get_intake_prompt(cfg)
-        system_prompt = base_prompt + f"\n\nValid categories:\n{cat_catalog}"
+        schema_spec = (
+            'Return ONLY a valid JSON object matching these exact keys:\n'
+            '{"description": str, "category_id": "C001".."C030", '
+            '"subcategory": str|null, "taluka": str|null, "locality": str|null, '
+            '"location": str|null, "urgency": "LOW"|"MEDIUM"|"HIGH"|"CRITICAL", '
+            '"sentiment": "CALM"|"CONCERNED"|"DISTRESSED"|"URGENT", '
+            '"affected_scope": "INDIVIDUAL"|"LOCALITY"|"PUBLIC_HAZARD", '
+            '"missing_information": list[str], "confidence": float (0.0..1.0), '
+            '"concise_rationale": str}.\n'
+            "Leave missing_information as [] when complaint description and location are clear."
+        )
+        system_prompt = f"{base_prompt}\n\n{schema_spec}\n\nValid categories:\n{cat_catalog}"
         hint_line = (
             f"\nNormalized civic hints: {classification_text}"
             if classification_text != complaint_text
@@ -569,8 +654,12 @@ def run_structured_intake(
                         max_retries=0,
                     )
 
-                structured = llm.with_structured_output(
-                    IntakeExtractionOutput, include_raw=True
+                structured = (
+                    llm.with_structured_output(
+                        IntakeExtractionOutput, method="json_mode", include_raw=True
+                    )
+                    if p_mode == "qwen"
+                    else llm.with_structured_output(IntakeExtractionOutput, include_raw=True)
                 )
                 raw_resp = structured.invoke(
                     [SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)]
@@ -580,10 +669,19 @@ def run_structured_intake(
                 if not isinstance(parsed, IntakeExtractionOutput):
                     raise RuntimeError(f"{p_mode} returned invalid structured payload.")
 
-                if parsed.category_id not in valid_ids:
+                if not parsed.category_id or parsed.category_id not in valid_ids:
                     raise RuntimeError(
                         f"{p_mode} returned unknown category_id={parsed.category_id!r}."
                     )
+                if "<think>" in (parsed.concise_rationale or "").lower():
+                    parsed.concise_rationale = re.sub(
+                        r"<think>.*?</think>",
+                        "",
+                        parsed.concise_rationale,
+                        flags=re.IGNORECASE | re.DOTALL,
+                    ).strip()[:300]
+                if not (parsed.description or "").strip():
+                    parsed.description = complaint_text.strip()[:2000]
                 tal, loc, fmt = _extract_location(
                     classification_text,
                     location_map,
@@ -620,11 +718,25 @@ def run_structured_intake(
                     return res
             except Exception as exc:
                 logger.warning(
-                    "LLM provider %s (%s) failed/open, trying next (%s)",
+                    "LLM provider %s (%s) failed/open (%s)",
                     provider_mode,
                     provider_model,
-                    exc,
+                    _redact_secrets(str(exc), cfg),
                 )
+
+        # Real LLM failure must preserve complaint and route to clarification/human review
+        failed_model = providers[0][1] if providers else cfg.qwen_model
+        return _preserved_failure_extract(
+            session,
+            complaint_text=complaint_text,
+            classification_text=classification_text,
+            location_hint=location_hint,
+            taluka_hint=taluka_hint,
+            locality_hint=locality_hint,
+            provider_mode=mode,
+            model_name=failed_model,
+            settings=cfg,
+        )
 
     return _fallback_extract(
         session,
@@ -731,7 +843,10 @@ def transcribe_voice_complaint(
             if sarvam_res is not None:
                 return sarvam_res
         except Exception as exc:
-            logger.warning("Sarvam STT failed/open, attempting fallback (%s)", exc)
+            logger.warning(
+                "Sarvam STT failed/open, attempting fallback (%s)",
+                _redact_secrets(str(exc), cfg),
+            )
 
     if voice_pref in {"auto", "gemini", "sarvam"} and cfg.google_api_key.strip():
         def _gemini_transcribe() -> tuple[str, str, str]:
@@ -774,7 +889,10 @@ def transcribe_voice_complaint(
             if gemini_res is not None:
                 return gemini_res
         except Exception as exc:
-            logger.warning("Gemini audio STT failed/open, falling back locally (%s)", exc)
+            logger.warning(
+                "Gemini audio STT failed/open, falling back locally (%s)",
+                _redact_secrets(str(exc), cfg),
+            )
 
     return _mock_transcribe()
 
@@ -782,18 +900,13 @@ def transcribe_voice_complaint(
 def _build_provider_chain(
     cfg: Settings, primary_mode: str
 ) -> list[tuple[str, str]]:
-    """Build ordered list of (mode, model) pairs for Qwen <-> Gemini LLM failover.
+    """Build single-provider list (Groq Qwen 3.8 27B primary; optional explicit Gemini).
 
-    Primary provider is tried first; configured secondary provider is added before
-    deterministic local fallback.
+    General intake never chains across Alibaba, OpenRouter, OpenAI, or Gemini on Qwen
+    failure; failed calls preserve the complaint and route to human review instead.
     """
-    chain: list[tuple[str, str]] = []
     if primary_mode == "qwen":
-        chain.append(("qwen", cfg.qwen_model))
-        if cfg.google_api_key.strip():
-            chain.append(("gemini", cfg.gemini_model))
-    elif primary_mode == "gemini":
-        chain.append(("gemini", cfg.gemini_model))
-        if cfg.qwen_api_key.strip():
-            chain.append(("qwen", cfg.qwen_model))
-    return chain
+        return [("qwen", cfg.qwen_model)]
+    if primary_mode == "gemini":
+        return [("gemini", cfg.gemini_model)]
+    return []
