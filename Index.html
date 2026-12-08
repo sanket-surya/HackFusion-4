@@ -1508,6 +1508,7 @@
         showToast('Offline preview voice sample inserted.');
         return;
       }
+      const cleanMime = String(mimeType || 'audio/webm').split(';')[0].trim() || 'audio/webm';
       const label = document.getElementById('voice-label');
       label.textContent = 'Transcribing...';
       try {
@@ -1516,7 +1517,7 @@
           body: JSON.stringify({
             audio_base64: audioBase64,
             audio_filename: filename,
-            mime_type: mimeType,
+            mime_type: cleanMime,
             transcript_override: transcriptOverride,
             language: currentLang,
             taluka_hint: locationSelect.value || 'Nanded',

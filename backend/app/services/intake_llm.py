@@ -661,6 +661,7 @@ def transcribe_voice_complaint(
     Sarvam AI STT (primary) -> Gemini multimodal audio -> deterministic mock fallback.
     """
     cfg = settings or get_settings()
+    clean_mime = (mime_type or "audio/wav").split(";")[0].strip().lower() or "audio/wav"
     raw_bytes = b""
     if audio_base64:
         try:
@@ -702,7 +703,7 @@ def transcribe_voice_complaint(
             resp = httpx.post(
                 cfg.sarvam_api_url.strip(),
                 headers={"api-subscription-key": cfg.sarvam_api_key.strip()},
-                files={"file": (audio_filename, raw_bytes, mime_type)},
+                files={"file": (audio_filename, raw_bytes, clean_mime)},
                 data={
                     "model": cfg.sarvam_stt_model.strip() or "saaras:v4",
                     "mode": "transcribe",
@@ -755,7 +756,7 @@ def transcribe_voice_complaint(
                     },
                     {
                         "type": "media",
-                        "mime_type": mime_type,
+                        "mime_type": clean_mime,
                         "data": audio_base64.strip(),
                     },
                 ]
