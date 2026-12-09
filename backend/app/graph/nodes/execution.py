@@ -39,36 +39,50 @@ def routing_node(
     settings: Settings | None = None,
 ) -> GrievanceState:
     """Node 8B-1: Resolve responsible department from DB category_master -> department_directory."""
-    timer = SpanTimer()
     db_session, cfg = resolve_node_runtime(config, session=session, settings=settings)
-    cat = (
-        db_session.get(CategoryMaster, state["category_id"])
-        if state.get("category_id")
-        else None
-    )
-    dept = (
-        db_session.get(DepartmentDirectory, cat.responsible_department_id)
-        if cat
-        else None
-    )
-    dept_id = dept.department_id if dept else state.get("department_id")
-    dept_name = dept.department_name if dept else state.get("department_assigned")
-
     trace = TraceSession.load_or_create(
         grievance_id=state["grievance_id"],
         trace_id=state.get("trace_id"),
         settings=cfg,
     )
-    trace.record_span(
+    with trace.observe_step(
         "routing",
-        latency_ms=timer.elapsed_ms(),
-        attributes={
-            "route": "routine_controlled_action",
-            "department_id": dept_id,
-            "department_name": dept_name,
-            "officer_review_recommended": bool(state.get("officer_review_recommended", False)),
+        as_type="agent",
+        input_data={
+            "category_id": state.get("category_id"),
+            "policy_decision": state.get("policy_decision"),
+            "priority": state.get("priority"),
+            "fallback_department_id": state.get("department_id"),
         },
-    )
+    ) as step:
+        cat = (
+            db_session.get(CategoryMaster, state["category_id"])
+            if state.get("category_id")
+            else None
+        )
+        dept = (
+            db_session.get(DepartmentDirectory, cat.responsible_department_id)
+            if cat
+            else None
+        )
+        dept_id = dept.department_id if dept else state.get("department_id")
+        dept_name = dept.department_name if dept else state.get("department_assigned")
+        officer_rec = bool(state.get("officer_review_recommended", False))
+
+        step.set_result(
+            output_data={
+                "route": "routine_controlled_action",
+                "department_id": dept_id,
+                "department_name": dept_name,
+                "officer_review_recommended": officer_rec,
+            },
+            attributes={
+                "route": "routine_controlled_action",
+                "department_id": dept_id,
+                "department_name": dept_name,
+                "officer_review_recommended": officer_rec,
+            },
+        )
     return {
         **state,
         "department_id": dept_id,
@@ -84,42 +98,65 @@ def action_node(
     settings: Settings | None = None,
 ) -> GrievanceState:
     """Node 8B-2: Authorize simulated work order for HIGH-confidence ROUTINE_ELIGIBLE cases."""
-    timer = SpanTimer()
     _, cfg = resolve_node_runtime(config, session=session, settings=settings)
     grievance_id = state["grievance_id"]
-
-    can_create_wo = (
-        bool(state.get("citizen_confirmed", False))
-        and not bool(state.get("sensitive", False))
-        and not bool(state.get("identity_hiding", False))
-        and not bool(state.get("ml_sensitive_flagged", False))
-        and not bool(state.get("disputed", False))
-        and not bool(state.get("human_review_required", False))
-        and state.get("confidence_level") == "HIGH"
-        and state.get("policy_decision") == "ROUTINE_ELIGIBLE"
-        and bool(state.get("department_id"))
-    )
-
-    final_status = "SIMULATED_WORK_ORDER_CREATED" if can_create_wo else "HUMAN_REVIEW_REQUIRED"
-
     trace = TraceSession.load_or_create(
         grievance_id=grievance_id,
         trace_id=state.get("trace_id"),
         settings=cfg,
     )
-    trace.record_span(
+    with trace.observe_step(
         "tool_authorization",
-        latency_ms=timer.elapsed_ms(),
-        attributes={
+        as_type="tool",
+        input_data={
             "tool_name": "create_mock_work_order",
-            "authorized": can_create_wo,
+            "citizen_confirmed": bool(state.get("citizen_confirmed", False)),
+            "confidence_level": state.get("confidence_level"),
             "policy_decision": state.get("policy_decision"),
+            "sensitive": bool(state.get("sensitive", False)),
+            "human_review_required": bool(state.get("human_review_required", False)),
+            "department_id": state.get("department_id"),
         },
-    )
+    ) as step:
+        can_create_wo = (
+            bool(state.get("citizen_confirmed", False))
+            and not bool(state.get("sensitive", False))
+            and not bool(state.get("identity_hiding", False))
+            and not bool(state.get("ml_sensitive_flagged", False))
+            and not bool(state.get("disputed", False))
+            and not bool(state.get("human_review_required", False))
+            and state.get("confidence_level") == "HIGH"
+            and state.get("policy_decision") == "ROUTINE_ELIGIBLE"
+            and bool(state.get("department_id"))
+        )
+
+        final_status = (
+            "SIMULATED_WORK_ORDER_CREATED" if can_create_wo else "HUMAN_REVIEW_REQUIRED"
+        )
+        step.set_result(
+            output_data={
+                "tool_name": "create_mock_work_order",
+                "authorized": can_create_wo,
+                "policy_decision": state.get("policy_decision"),
+                "final_status": final_status,
+            },
+            attributes={
+                "tool_name": "create_mock_work_order",
+                "authorized": can_create_wo,
+                "policy_decision": state.get("policy_decision"),
+            },
+        )
     if not can_create_wo:
         trace.record_span(
             "mock_work_order",
             latency_ms=0.1,
+            input_data={"authorized": False, "policy_decision": state.get("policy_decision")},
+            output_data={
+                "work_order_created": False,
+                "blocked": True,
+                "is_simulated": True,
+                "external_contact_called": False,
+            },
             attributes={
                 "work_order_created": False,
                 "blocked": True,
@@ -295,27 +332,57 @@ def persist_and_finalize_node(
         else None
     )
 
+    trace = TraceSession.load_or_create(
+        grievance_id=grievance_id,
+        trace_id=state.get("trace_id"),
+        settings=cfg,
+    )
+
     # 3. Create simulated WorkOrder only when authorized on HIGH-confidence routine path
     work_order_id = state.get("work_order_id")
     if bool(state.get("work_order_created", False)) and state.get("department_id"):
-        work_order_id, wo_aud_id = issue_simulated_work_order(
-            db_session,
-            grievance_id=grievance_id,
-            department_id=str(state["department_id"]),
-            subcategory=state.get("subcategory"),
-            location=state.get("location"),
-            category=cat,
-            actor_type="AI_SYSTEM_DEMO",
-            actor_name="controlled-action-node",
-            created_by="AI_SYSTEM_DEMO",
-            model_name=state.get("model_name"),
-            confidence=state.get("confidence"),
-            policy_result=state.get("policy_decision"),
-            sensitive=bool(state.get("sensitive", False)),
-            identity_hiding=bool(state.get("identity_hiding", False)),
-        )
-        if wo_aud_id:
-            audit_ids.append(wo_aud_id)
+        with trace.observe_step(
+            "mock_work_order",
+            as_type="tool",
+            input_data={
+                "grievance_id": grievance_id,
+                "department_id": str(state["department_id"]),
+                "category_id": state.get("category_id"),
+                "authorized": True,
+            },
+        ) as wo_step:
+            work_order_id, wo_aud_id = issue_simulated_work_order(
+                db_session,
+                grievance_id=grievance_id,
+                department_id=str(state["department_id"]),
+                subcategory=state.get("subcategory"),
+                location=state.get("location"),
+                category=cat,
+                actor_type="AI_SYSTEM_DEMO",
+                actor_name="controlled-action-node",
+                created_by="AI_SYSTEM_DEMO",
+                model_name=state.get("model_name"),
+                confidence=state.get("confidence"),
+                policy_result=state.get("policy_decision"),
+                sensitive=bool(state.get("sensitive", False)),
+                identity_hiding=bool(state.get("identity_hiding", False)),
+            )
+            if wo_aud_id:
+                audit_ids.append(wo_aud_id)
+            wo_step.set_result(
+                output_data={
+                    "work_order_created": True,
+                    "work_order_id": work_order_id,
+                    "is_simulated": True,
+                    "external_contact_called": False,
+                },
+                attributes={
+                    "work_order_created": True,
+                    "work_order_id": work_order_id,
+                    "is_simulated": True,
+                    "external_contact_called": False,
+                },
+            )
 
     # 4. Persist duplicates, SLA prediction, review queue item, and live RAG embedding
     _persist_duplicates_and_alerts(db_session, state, audit_ids)
@@ -379,25 +446,23 @@ def persist_and_finalize_node(
     db_session.commit()
     get_cache().invalidate_prefix("hotspots:", settings=cfg)
 
-    trace = TraceSession.load_or_create(
-        grievance_id=grievance_id,
-        trace_id=state.get("trace_id"),
-        settings=cfg,
-    )
-    if bool(state.get("work_order_created", False)):
-        trace.record_span(
-            "mock_work_order",
-            latency_ms=timer.elapsed_ms(),
-            attributes={
-                "work_order_created": True,
-                "work_order_id": work_order_id,
-                "is_simulated": True,
-                "external_contact_called": False,
-            },
-        )
     trace.record_span(
         "final_status",
-        latency_ms=0.2,
+        latency_ms=max(0.2, timer.elapsed_ms()),
+        input_data={
+            "grievance_id": grievance_id,
+            "work_order_id": work_order_id,
+            "department_id": state.get("department_id"),
+            "sla_risk": state.get("sla_risk"),
+        },
+        output_data={
+            "status": final_status,
+            "policy_decision": state.get("policy_decision"),
+            "confidence": state.get("confidence"),
+            "confidence_level": state.get("confidence_level"),
+            "human_override": False,
+            "audit_event_count": len(audit_ids),
+        },
         attributes={
             "status": final_status,
             "policy_decision": state.get("policy_decision"),

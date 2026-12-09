@@ -262,6 +262,92 @@ def _build_draft_response(
     )
 
 
+def _is_protected_trace_state(state: dict[str, Any]) -> bool:
+    return bool(
+        state.get("sensitive")
+        or state.get("identity_hiding")
+        or state.get("ml_sensitive_flagged")
+    )
+
+
+def _build_stage1_trace_input(
+    initial_state: GrievanceState, final_stage1_state: dict[str, Any]
+) -> dict[str, Any]:
+    protected = _is_protected_trace_state(final_stage1_state)
+    is_voice = bool(
+        initial_state.get("audio_base64") or initial_state.get("transcript_override")
+    )
+    return {
+        "grievance_id": initial_state.get("grievance_id"),
+        "thread_id": initial_state.get("thread_id"),
+        "input_channel": "voice" if is_voice else "text",
+        "language": final_stage1_state.get("language") or initial_state.get("language"),
+        "complaint_summary": (
+            "[REDACTED SENSITIVE COMPLAINT]"
+            if protected
+            else str(initial_state.get("original_text") or "")[:500]
+        ),
+        "location_hint": (
+            "[PROTECTED]"
+            if protected
+            else (
+                initial_state.get("location")
+                or initial_state.get("locality")
+                or initial_state.get("taluka")
+            )
+        ),
+    }
+
+
+def _build_stage_trace_output(state: dict[str, Any]) -> dict[str, Any]:
+    protected = _is_protected_trace_state(state)
+    return {
+        "grievance_id": state.get("grievance_id"),
+        "status": state.get("status"),
+        "category_id": state.get("category_id"),
+        "subcategory": state.get("subcategory"),
+        "department_id": state.get("department_id"),
+        "department_assigned": state.get("department_assigned"),
+        "location": "[PROTECTED]" if protected else state.get("location"),
+        "priority": state.get("priority"),
+        "urgency": state.get("urgency"),
+        "confidence": state.get("confidence"),
+        "confidence_level": state.get("confidence_level"),
+        "sensitive": bool(state.get("sensitive")),
+        "policy_decision": state.get("policy_decision"),
+        "human_review_required": state.get("human_review_required"),
+        "work_order_created": state.get("work_order_created"),
+        "work_order_id": state.get("work_order_id"),
+        "sla_risk": state.get("sla_risk"),
+    }
+
+
+def _build_stage2_trace_input(
+    state: dict[str, Any], resume_payload: dict[str, Any]
+) -> dict[str, Any]:
+    protected = _is_protected_trace_state(state)
+    return {
+        "grievance_id": state.get("grievance_id"),
+        "thread_id": state.get("thread_id"),
+        "citizen_confirmed": bool(resume_payload.get("citizen_confirmed", False)),
+        "disputed": bool(resume_payload.get("disputed", False)),
+        "edited_fields": [
+            k
+            for k in (
+                "description",
+                "category_id",
+                "subcategory",
+                "location",
+                "taluka",
+                "locality",
+                "urgency",
+            )
+            if resume_payload.get(k)
+        ],
+        "location": "[PROTECTED]" if protected else state.get("location"),
+    }
+
+
 def _invoke_draft_graph(
     session: Session,
     *,
@@ -289,11 +375,23 @@ def _invoke_draft_graph(
         "run_name": run_name,
     }
 
-    graph.invoke(initial_state, config=config)
-    session.commit()
+    with trace_session.stage_span(
+        "stage_1_intake_pipeline",
+        as_type="agent",
+        session_id=thread_id,
+        trace_name=f"Grievance {grievance_id}",
+        metadata={"run_name": run_name},
+    ) as stage:
+        graph.invoke(initial_state, config=config)
+        session.commit()
 
-    snap = graph.get_state(config)
-    return dict(snap.values)  # type: ignore[return-value]
+        snap = graph.get_state(config)
+        out_state = dict(snap.values)
+        stage.set_input(_build_stage1_trace_input(initial_state, out_state))
+        stage.set_output(_build_stage_trace_output(out_state))
+
+    trace_session.flush(remote=True)
+    return out_state  # type: ignore[return-value]
 
 
 def run_intake_draft_workflow(
@@ -476,5 +574,25 @@ def resume_or_submit_grievance(
     if "confidence_override" in request.model_fields_set:
         resume_payload["confidence_override"] = request.confidence_override
 
-    final_state: GrievanceState = graph.invoke(Command(resume=resume_payload), config=config)
+    pre_state = dict(snap.values)
+    trace_session = TraceSession.load_or_create(
+        grievance_id=str(pre_state.get("grievance_id") or thread_id),
+        trace_id=pre_state.get("trace_id"),
+        settings=cfg,
+    )
+    with trace_session.stage_span(
+        "stage_2_policy_execution_pipeline",
+        as_type="agent",
+        session_id=thread_id,
+        trace_name=f"Grievance {trace_session.grievance_id}",
+        input_data=_build_stage2_trace_input(pre_state, resume_payload),
+        metadata={"run_name": "grievance_policy_submission"},
+    ) as stage:
+        final_state: GrievanceState = graph.invoke(
+            Command(resume=resume_payload), config=config
+        )
+        stage.set_input(_build_stage2_trace_input(dict(final_state), resume_payload))
+        stage.set_output(_build_stage_trace_output(dict(final_state)))
+
+    trace_session.flush(remote=True)
     return final_state

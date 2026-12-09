@@ -268,3 +268,136 @@ def test_workflow_idempotency_priority_sync_and_middleware(
         assert wo_resp.status_code == 200
         assert len(wo_resp.json()) == 1
     get_settings.cache_clear()
+
+
+def test_agent_trace_io_hierarchy_timing_and_sensitive_redaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "p_trace_io.db"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_path.as_posix()}")
+    monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("LLM_PROVIDER", "mock")
+    monkeypatch.setenv("DEMO_AUTH_ENABLED", "true")
+    monkeypatch.setenv("LANGFUSE_ENABLED", "true")
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-lf-test-ci")
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-lf-test-ci")
+    get_settings.cache_clear()
+
+    recorded_otel_calls: list[dict[str, object]] = []
+
+    class _FakeObs:
+        def __init__(self, entry: dict[str, object]) -> None:
+            self._entry = entry
+
+        def __enter__(self) -> _FakeObs:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def update(self, **kwargs: object) -> None:
+            self._entry.setdefault("updates", []).append(kwargs)  # type: ignore[attr-defined]
+
+    class _FakeLangfuseClient:
+        def start_as_current_observation(self, **kwargs: object) -> _FakeObs:
+            entry = dict(kwargs)
+            recorded_otel_calls.append(entry)
+            return _FakeObs(entry)
+
+        def flush(self) -> None:
+            return None
+
+    from backend.app.observability import langfuse_client as lf_mod
+
+    monkeypatch.setattr(lf_mod, "_get_shared_langfuse_client", lambda _cfg: _FakeLangfuseClient())
+
+    with TestClient(create_app()) as client:
+        # 1. Routine flow: every span records non-null input/output, Messages structure, and order
+        draft = client.post(
+            "/api/intake/draft",
+            json={
+                "complaint_text": (
+                    "There is a large pothole on main road near Pathrad causing traffic delays."
+                ),
+                "taluka_hint": "Himayatnagar",
+                "locality_hint": "Pathrad",
+            },
+        ).json()
+        sub = client.post(
+            "/api/grievances",
+            json={"thread_id": draft["thread_id"], "citizen_confirmed": True},
+        ).json()
+        assert sub["status"] == "SIMULATED_WORK_ORDER_CREATED"
+
+        tr = client.get(
+            f"/api/traces/{sub['grievance_id']}", headers={"X-Demo-Role": "officer"}
+        ).json()
+        spans = tr["spans"]
+        names = [sp["span_name"] for sp in spans]
+        assert names.index("mock_work_order") < names.index("final_status")
+
+        for sp in spans:
+            assert sp["input"] is not None, f"{sp['span_name']} missing input"
+            assert sp["output"] is not None, f"{sp['span_name']} missing output"
+            assert sp["started_at"] != sp["ended_at"]
+            assert sp["latency_ms"] > 0
+
+        intake_sp = next(sp for sp in spans if sp["span_name"] == "intake_generation")
+        assert isinstance(intake_sp["input"], list)
+        assert intake_sp["input"][0]["role"] == "system"
+        assert intake_sp["input"][1]["role"] == "user"
+        assert "Pathrad" in intake_sp["input"][1]["content"]
+        assert intake_sp["output"]["role"] == "assistant"
+        assert intake_sp["output"]["content"]["category_id"] == "C001"
+
+        # OTEL parent stages attached trace_context while child observations inherited context
+        stage_calls = [
+            c
+            for c in recorded_otel_calls
+            if c["name"] in {"stage_1_intake_pipeline", "stage_2_policy_execution_pipeline"}
+        ]
+        child_calls = [
+            c
+            for c in recorded_otel_calls
+            if c["name"] in {"intake_generation", "policy_gate", "mock_work_order"}
+        ]
+        assert len(stage_calls) == 2
+        assert all(c["trace_context"] is not None for c in stage_calls)
+        assert all(c["trace_context"] is None for c in child_calls)
+        assert any(
+            u.get("output")  # type: ignore[attr-defined]
+            for sc in stage_calls
+            for u in sc.get("updates", [])  # type: ignore[attr-defined]
+        )
+
+        # 2. Sensitive flow: masks complaint/location in trace & redacts for basic view
+        sens_draft = client.post(
+            "/api/intake/draft",
+            json={
+                "complaint_text": (
+                    "Confidential report: women-safety harassment concern at Main Chowk."
+                )
+            },
+        ).json()
+        sens_sub = client.post(
+            "/api/grievances",
+            json={"thread_id": sens_draft["thread_id"], "citizen_confirmed": True},
+        ).json()
+
+        off_trace = client.get(
+            f"/api/traces/{sens_sub['grievance_id']}", headers={"X-Demo-Role": "officer"}
+        ).json()
+        off_intake = next(
+            sp for sp in off_trace["spans"] if sp["span_name"] == "intake_generation"
+        )
+        assert "Main Chowk" not in str(off_intake["input"])
+        assert "REDACTED SENSITIVE COMPLAINT" in str(off_intake["input"])
+
+        basic_trace = client.get(
+            f"/api/traces/{sens_sub['grievance_id']}", headers={"X-Demo-Role": "officer_basic"}
+        ).json()
+        assert basic_trace["langfuse_url"] is None
+        for sp in basic_trace["spans"]:
+            assert sp["input"] is None
+            assert sp["output"] is None
+    get_settings.cache_clear()

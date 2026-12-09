@@ -2041,12 +2041,17 @@
       try {
         const tr = await apiFetch(`/api/traces/${encodeURIComponent(traceOrGrievanceId)}`);
         const spansHtml = (tr.spans || []).map(sp => `
-          <div class="rounded-lg border border-slate-200 p-2.5 space-y-1">
+          <div class="rounded-lg border border-slate-200 p-2.5 space-y-1.5">
             <div class="flex items-center justify-between text-xs">
               <span class="font-semibold text-slate-900">${escapeHtml(sp.span_name)}</span>
               <span class="font-mono text-indigo-600">${Number(sp.latency_ms || 0).toFixed(1)} ms</span>
             </div>
-            <pre class="text-[10px] bg-slate-50 rounded p-2 overflow-x-auto text-slate-600">${escapeHtml(JSON.stringify(sp.attributes || {}, null, 2))}</pre>
+            ${sp.input !== null && sp.input !== undefined ? `<div><div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500">Input</div><pre class="text-[10px] bg-slate-50 rounded p-2 overflow-x-auto text-slate-700">${escapeHtml(JSON.stringify(sp.input, null, 2))}</pre></div>` : ''}
+            ${sp.output !== null && sp.output !== undefined ? `<div><div class="text-[10px] font-semibold uppercase tracking-wider text-emerald-700">Output</div><pre class="text-[10px] bg-emerald-50/50 rounded p-2 overflow-x-auto text-slate-700">${escapeHtml(JSON.stringify(sp.output, null, 2))}</pre></div>` : ''}
+            <details class="text-[10px] text-slate-500">
+              <summary class="cursor-pointer font-semibold hover:text-slate-700">Attributes</summary>
+              <pre class="mt-1 bg-slate-50 rounded p-2 overflow-x-auto text-slate-600">${escapeHtml(JSON.stringify(sp.attributes || {}, null, 2))}</pre>
+            </details>
           </div>
         `).join('');
         openModal(

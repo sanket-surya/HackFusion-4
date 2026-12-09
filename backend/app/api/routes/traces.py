@@ -80,7 +80,7 @@ def _sanitize_trace_for_viewer(
         attrs = dict(sp.get("attributes") or {})
         for key in _SENSITIVE_SPAN_KEYS:
             attrs.pop(key, None)
-        sanitized_spans.append({**sp, "attributes": attrs})
+        sanitized_spans.append({**sp, "input": None, "output": None, "attributes": attrs})
     return {**record, "langfuse_url": None, "spans": sanitized_spans}
 
 

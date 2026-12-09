@@ -28,6 +28,8 @@ class TraceSpanOut(BaseModel):
     started_at: str
     ended_at: str
     latency_ms: float
+    input: Any = None
+    output: Any = None
     attributes: dict[str, Any]
 
 
