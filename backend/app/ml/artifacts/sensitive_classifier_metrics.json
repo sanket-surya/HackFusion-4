@@ -1,7 +1,7 @@
 {
   "model_name": "complement_nb",
   "model_version": "1.0.0",
-  "trained_at": "2026-12-04T06:30:36.923607+00:00",
+  "trained_at": "2026-12-09T05:09:07.300104+00:00",
   "dataset_path": "mock_grievance_history (1).csv",
   "raw_rows": 800,
   "deduplicated_rows": 690,

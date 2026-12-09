@@ -749,6 +749,27 @@ def run_structured_intake(
     )
 
 
+def _extract_message_text(content: Any) -> str:
+    """Extract plain text from string or structured LangChain message blocks."""
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, str):
+                if block.strip():
+                    parts.append(block.strip())
+            elif isinstance(block, dict):
+                block_type = str(block.get("type") or "").lower()
+                if block_type in {"thinking", "reasoning"}:
+                    continue
+                text = block.get("text")
+                if isinstance(text, str) and text.strip():
+                    parts.append(text.strip())
+        return " ".join(parts).strip()
+    return str(content).strip() if content is not None else ""
+
+
 def _sarvam_language_code(language: str) -> str:
     """Map short ISO language code to Sarvam BCP-47 code."""
     return {
@@ -877,7 +898,7 @@ def transcribe_voice_complaint(
                 ]
             )
             response = llm.invoke([msg])
-            transcript = str(response.content).strip()
+            transcript = _extract_message_text(response.content)
             if len(transcript) < 3:
                 raise RuntimeError("Empty transcript returned by Gemini audio.")
             return transcript, detect_language(transcript, language), "gemini_audio"

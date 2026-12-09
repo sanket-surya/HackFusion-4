@@ -285,6 +285,79 @@ def test_sarvam_voice_stt_primary_and_failover(monkeypatch: pytest.MonkeyPatch) 
     get_circuit_breaker("sarvam_stt").reset()
 
 
+def test_gemini_audio_failover_extracts_structured_content_blocks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert Settings(_env_file=None).gemini_model == "gemini-3.5-flash-lite"
+
+    audio_b64 = base64.b64encode(b"RIFFdemoaudio").decode("ascii")
+    cfg = Settings(
+        _env_file=None,
+        voice_stt_provider="auto",
+        sarvam_api_key="fake-sarvam-key",
+        google_api_key="fake-gem-key",
+    )
+
+    def _fail_post(*_args: Any, **_kwargs: Any) -> _DummyResponse:
+        raise RuntimeError("sarvam down")
+
+    responses: list[Any] = [
+        [
+            {"type": "thinking", "text": "internal thought"},
+            {
+                "type": "text",
+                "text": "पाणी पुरवठा पाईपलाईन फुटली आहे.",
+                "extras": {"signature": "sig123"},
+            },
+        ],
+        [{"type": "text", "text": "", "extras": {"signature": "empty"}}],
+    ]
+    seen_models: list[str] = []
+
+    class _FakeGeminiAudio:
+        def __init__(self, **kwargs: Any) -> None:
+            seen_models.append(str(kwargs.get("model")))
+
+        def invoke(self, _msgs: Any) -> Any:
+            payload = responses.pop(0)
+            return type("Resp", (), {"content": payload})()
+
+    import langchain_google_genai
+
+    monkeypatch.setattr(httpx, "post", _fail_post)
+    monkeypatch.setattr(langchain_google_genai, "ChatGoogleGenerativeAI", _FakeGeminiAudio)
+    sarvam_breaker = get_circuit_breaker("sarvam_stt")
+    gemini_breaker = get_circuit_breaker("gemini_audio")
+    sarvam_breaker.reset()
+    gemini_breaker.reset()
+
+    try:
+        transcript, lang, mode = transcribe_voice_complaint(
+            audio_base64=audio_b64,
+            audio_filename="water.wav",
+            language="mr",
+            settings=cfg,
+        )
+        assert seen_models == ["gemini-3.5-flash-lite"]
+        assert mode == "gemini_audio"
+        assert lang == "mr"
+        assert transcript == "पाणी पुरवठा पाईपलाईन फुटली आहे."
+
+        # Empty text inside structured blocks must not pass as a valid transcript
+        fb_text, fb_lang, fb_mode = transcribe_voice_complaint(
+            audio_base64=audio_b64,
+            audio_filename="marathi_note.wav",
+            language="mr",
+            settings=cfg,
+        )
+        assert fb_mode == "mock_voice_transcriber"
+        assert fb_lang == "mr"
+        assert len(fb_text) > 10
+    finally:
+        sarvam_breaker.reset()
+        gemini_breaker.reset()
+
+
 def test_offline_embeddings_and_local_complement_nb_make_zero_network_calls(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

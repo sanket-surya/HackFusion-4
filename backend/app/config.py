@@ -42,7 +42,7 @@ class Settings(BaseSettings):
     qwen_base_url: str = "https://api.groq.com/openai/v1"
     qwen_model: str = "qwen/qwen3.8-27b"
     google_api_key: str = ""
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
 
     voice_stt_provider: str = "auto"
     sarvam_api_key: str = ""
