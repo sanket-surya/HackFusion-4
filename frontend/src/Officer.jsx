@@ -258,8 +258,10 @@ export function Dashboard() {
 }
 
 export function OfficerList({ kind = 'all' }) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const [view, setView] = useState('live')
   const [cases, setCases] = useState([])
+  const [historyRows, setHistoryRows] = useState([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [query, setQuery] = useState('')
@@ -267,6 +269,7 @@ export function OfficerList({ kind = 'all' }) {
   const [cat, setCat] = useState('all')
 
   useEffect(() => {
+    setView('live')
     setLoading(true)
     grievancesApi.list({ limit: 200 })
       .then(setCases)
@@ -274,9 +277,25 @@ export function OfficerList({ kind = 'all' }) {
       .finally(() => setLoading(false))
   }, [kind])
 
+  useEffect(() => {
+    if (kind !== 'all' || view !== 'history') return
+    setLoading(true)
+    setError('')
+    catalogApi.listHistory({
+      limit: 100,
+      q: query.trim() || undefined,
+      category_id: cat !== 'all' ? cat : undefined,
+    })
+      .then(setHistoryRows)
+      .catch(err => setError(err?.detail || 'Failed to load historical dataset.'))
+      .finally(() => setLoading(false))
+  }, [kind, view, query, cat])
+
   const title = { all: 'allCases', pending: 'pending', high: 'high', sensitive: 'sensitive', predictions: 'predictions' }[kind]
   const uniqueStatuses = ['all', ...new Set(cases.map(c => c.status).filter(Boolean))]
-  const uniqueCats = ['all', ...new Set(cases.map(c => c.category_id).filter(Boolean))]
+  const uniqueCats = ['all', ...new Set(
+    (view === 'history' ? historyRows : cases).map(c => c.category_id).filter(Boolean),
+  )]
 
   const records = cases.filter(c =>
     (kind === 'all'
@@ -294,22 +313,75 @@ export function OfficerList({ kind = 'all' }) {
 
   return (
     <>
-      <PageTitle eyebrow={t(kind === 'predictions' ? 'intelligence' : 'grievances')} title={t(title)} />
+      <PageTitle eyebrow={t(kind === 'predictions' ? 'intelligence' : 'grievances')} title={t(title)}>
+        <div className="button-row" style={{ marginTop: 10 }}>
+          <Link className="btn btn-primary" to="/complaints/new"><Plus size={16} />{t('file')}</Link>
+        </div>
+      </PageTitle>
+      {kind === 'all' && (
+        <div className="tabs" style={{ marginBottom: 16 }}>
+          <button type="button" className={view === 'live' ? 'selected' : ''} onClick={() => setView('live')}>
+            Live grievances ({cases.length})
+          </button>
+          <button type="button" className={view === 'history' ? 'selected' : ''} onClick={() => setView('history')}>
+            Historical dataset (800 CSV)
+          </button>
+        </div>
+      )}
       <div className="panel stack">
         <div className="toolbar">
           <Field label={t('search')}><input value={query} onChange={e => setQuery(e.target.value)} placeholder={t('searchHint')} /></Field>
-          <Field label={t('status')}>
-            <select value={status} onChange={e => setStatus(e.target.value)}>
-              {uniqueStatuses.map(s => <option key={s} value={s}>{s === 'all' ? t('all') : s.replace(/_/g, ' ')}</option>)}
-            </select>
-          </Field>
+          {view === 'live' && (
+            <Field label={t('status')}>
+              <select value={status} onChange={e => setStatus(e.target.value)}>
+                {uniqueStatuses.map(s => <option key={s} value={s}>{s === 'all' ? t('all') : s.replace(/_/g, ' ')}</option>)}
+              </select>
+            </Field>
+          )}
           <Field label={t('category')}>
             <select value={cat} onChange={e => setCat(e.target.value)}>
               {uniqueCats.map(c => <option key={c} value={c}>{c === 'all' ? t('all') : c}</option>)}
             </select>
           </Field>
         </div>
-        {loading ? <div className="empty"><Loader2 size={18} className="spin inline-icon" /> {t('loading')}</div> : error ? <p className="error">{error}</p> : <CaseTable records={records} />}
+        {loading ? (
+          <div className="empty"><Loader2 size={18} className="spin inline-icon" /> {t('loading')}</div>
+        ) : error ? (
+          <p className="error">{error}</p>
+        ) : view === 'history' ? (
+          historyRows.length ? (
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>{t('description')}</th>
+                    <th>{t('category')}</th>
+                    <th>{t('department')}</th>
+                    <th>{t('location')}</th>
+                    <th>{t('status')}</th>
+                    <th>{t('date')}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {historyRows.map(h => (
+                    <tr key={h.grievance_id}>
+                      <td>{h.grievance_id}</td>
+                      <td>{h.complaint_text}</td>
+                      <td>{h.category_id}</td>
+                      <td>{h.department_id}</td>
+                      <td>{[h.broad_location_locality, h.broad_location_taluka].filter(Boolean).join(', ')}</td>
+                      <td><Badge value={h.status} /></td>
+                      <td>{formatDate(h.submission_date, i18n.language)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : <Empty />
+        ) : (
+          <CaseTable records={records} />
+        )}
       </div>
     </>
   )
