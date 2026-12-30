@@ -35,7 +35,7 @@ COPY backend ./backend
 COPY scripts ./scripts
 COPY db ./db
 COPY Index.html ./
-COPY "Frontend civictriage_municipal_services_portal.html" ./
+COPY ["Frontend civictriage_municipal_services_portal.html", "./"]
 COPY *.csv ./
 COPY --from=frontend-builder /frontend/dist ./frontend/dist
 
