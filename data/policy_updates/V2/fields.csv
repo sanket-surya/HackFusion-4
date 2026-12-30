@@ -1,0 +1,5 @@
+﻿field_id,prompt,type,constraint
+landmark,Nearest public landmark,text,
+affected_sites,How many sites are affected?,integer,1..500
+recurring,Has this happened before?,boolean,
+impact,How widespread is the issue?,enum,single|street|area

@@ -1,0 +1,41 @@
+﻿category_id,category,subcategory,responsible_department_id,responsible_department,default_assignee,sla_days,sensitive,identity_hiding,default_priority,auto_resolution_allowed,policy_note,required_fields
+C001,Roads and Infrastructure,Potholes / damaged roads,D021,Road Inspection Cell,Road Inspection Cell - Duty Officer (Demo),4,False,False,HIGH,True,Eligible subject to original safeguards,landmark
+C002,Roads and Infrastructure,Footpath / sidewalk damage,D001,Public Works Department,Public Works Department - Duty Officer (Demo),6,False,False,MEDIUM,True,Eligible subject to original safeguards,affected_sites
+C003,Water Supply,Pipeline leakage,D022,Water Operations Cell,Water Operations Cell - Duty Officer (Demo),2,False,False,HIGH,True,Eligible subject to original safeguards,recurring
+C004,Water Supply,Irregular water supply,D002,Water Supply Department,Water Supply Department - Duty Officer (Demo),5,False,False,MEDIUM,True,Eligible subject to original safeguards,impact
+C005,Water Supply,Water quality concern,D002,Water Supply Department,Water Supply Department - Duty Officer (Demo),2,True,True,HIGH,False,Human review required,landmark
+C006,Sanitation and Waste,Missed waste collection,D003,Sanitation Department,Sanitation Department - Duty Officer (Demo),2,False,False,MEDIUM,True,Eligible subject to original safeguards,affected_sites
+C007,Sanitation and Waste,Open dumping / litter,D003,Sanitation Department,Sanitation Department - Duty Officer (Demo),3,False,False,MEDIUM,True,Eligible subject to original safeguards,recurring
+C008,Drainage and Flooding,Blocked drainage,D023,Sewer Maintenance Cell,Sewer Maintenance Cell - Duty Officer (Demo),1,False,False,HIGH,True,Eligible subject to original safeguards,impact
+C009,Street Lighting and Electricity,Streetlight not working,D005,Electricity Distribution Department,Electricity Distribution Department - Duty Officer (Demo),5,False,False,MEDIUM,True,Eligible subject to original safeguards,landmark
+C010,Street Lighting and Electricity,Exposed wire / electrical hazard,D005,Electricity Distribution Department,Electricity Distribution Department - Duty Officer (Demo),1,True,True,CRITICAL,False,Human review required,affected_sites
+C011,Public Health Services,Public health centre facility issue,D026,Health Inspection Cell,Health Inspection Cell - Duty Officer (Demo),4,False,False,MEDIUM,True,Eligible subject to original safeguards,recurring
+C012,Public Health Services,Unsafe public sanitation condition,D004,Public Health Department,Public Health Department - Duty Officer (Demo),1,False,False,HIGH,True,Eligible subject to original safeguards,impact
+C013,Revenue and Land Records,Delayed certificate / record service,D006,Revenue Department,Revenue Department - Duty Officer (Demo),10,False,False,LOW,True,Eligible subject to original safeguards,landmark
+C014,Revenue and Land Records,Land record correction request,D006,Revenue Department,Revenue Department - Duty Officer (Demo),15,False,True,MEDIUM,False,Human review required,affected_sites
+C015,Rural Civic Services,Gram panchayat service issue,D007,Rural Development Department,Rural Development Department - Duty Officer (Demo),7,False,False,MEDIUM,True,Eligible subject to original safeguards,recurring
+C016,Municipal Civic Services,Public park / public space maintenance,D008,Municipal Administration,Municipal Administration - Duty Officer (Demo),7,False,False,LOW,True,Eligible subject to original safeguards,impact
+C017,Women and Child Welfare,Women safety / harassment concern,D017,District Women Support Cell,District Women Support Cell - Duty Officer (Demo),1,True,True,CRITICAL,False,Human review required,landmark
+C018,Women and Child Welfare,Child safety / protection concern,D018,District Child Protection Unit,District Child Protection Unit - Duty Officer (Demo),1,True,True,CRITICAL,False,Human review required,affected_sites
+C019,Social Welfare,Welfare scheme application delay,D010,Social Justice Department,Social Justice Department - Duty Officer (Demo),10,False,True,MEDIUM,False,Human review required,recurring
+C020,Education,Government school infrastructure issue,D011,Education Department,Education Department - Duty Officer (Demo),6,False,False,MEDIUM,True,Eligible subject to original safeguards,impact
+C021,Transport,Bus stop / public transport facility issue,D028,Traffic Engineering Cell,Traffic Engineering Cell - Duty Officer (Demo),4,False,False,MEDIUM,True,Eligible subject to original safeguards,landmark
+C022,Agriculture,Agricultural extension service request,D013,Agriculture Department,Agriculture Department - Duty Officer (Demo),6,False,False,MEDIUM,True,Eligible subject to original safeguards,affected_sites
+C023,Agriculture,Irrigation support / canal maintenance,D013,Agriculture Department,Agriculture Department - Duty Officer (Demo),5,False,False,HIGH,True,Eligible subject to original safeguards,recurring
+C024,Animal Husbandry,Veterinary service access issue,D014,Animal Husbandry Department,Animal Husbandry Department - Duty Officer (Demo),3,False,False,MEDIUM,True,Eligible subject to original safeguards,impact
+C025,Food and Civil Supplies,Ration shop service grievance,D015,Food and Civil Supplies Department,Food and Civil Supplies Department - Duty Officer (Demo),7,False,True,MEDIUM,False,Human review required,landmark
+C026,Public Safety,Threat / immediate public safety concern,D016,Police / Public Safety Liaison,Police / Public Safety Liaison - Duty Officer (Demo),1,True,True,CRITICAL,False,Human review required,affected_sites
+C027,Disaster Management,Localised flooding / storm damage,D019,Disaster Management Cell,Disaster Management Cell - Duty Officer (Demo),1,False,False,CRITICAL,False,Human review required,recurring
+C028,District Coordination,Complaint routed to wrong department,D020,District Grievance Coordination Cell,District Grievance Coordination Cell - Duty Officer (Demo),2,False,False,LOW,True,Eligible subject to original safeguards,impact
+C029,District Coordination,Repeated unresolved civic issue,D020,District Grievance Coordination Cell,District Grievance Coordination Cell - Duty Officer (Demo),5,False,False,HIGH,False,Human review required,landmark
+C030,Public Health Services,Confidential medical-service access concern,D004,Public Health Department,Public Health Department - Duty Officer (Demo),3,True,True,HIGH,False,Human review required,affected_sites
+C031,Road Inspection,Broken bridge railing,D021,Road Inspection Cell,Road Inspection Cell - Duty Officer (Demo),3,False,False,MEDIUM,False,Human review required,recurring
+C032,Water Operations,Tanker delivery missed,D022,Water Operations Cell,Water Operations Cell - Duty Officer (Demo),3,False,False,MEDIUM,True,Eligible subject to original safeguards,impact
+C033,Sewer Maintenance,Overflowing sewer,D023,Sewer Maintenance Cell,Sewer Maintenance Cell - Duty Officer (Demo),4,False,False,MEDIUM,True,Eligible subject to original safeguards,landmark
+C034,Urban Forestry,Fallen tree,D024,Urban Forestry Cell,Urban Forestry Cell - Duty Officer (Demo),4,False,False,MEDIUM,False,Human review required,affected_sites
+C035,Accessibility,Inaccessible public building,D025,Accessibility Cell,Accessibility Cell - Duty Officer (Demo),4,False,False,MEDIUM,True,Eligible subject to original safeguards,recurring
+C036,Health Inspection,Medical waste dumping,D026,Health Inspection Cell,Health Inspection Cell - Duty Officer (Demo),4,True,True,MEDIUM,False,Human review required,impact
+C037,Digital Services,Portal data exposure,D027,Digital Services Cell,Digital Services Cell - Duty Officer (Demo),3,True,True,MEDIUM,False,Human review required,landmark
+C038,Traffic Engineering,Faulty traffic signal,D028,Traffic Engineering Cell,Traffic Engineering Cell - Duty Officer (Demo),4,False,False,MEDIUM,False,Human review required,affected_sites
+C039,Agricultural extension services and input-related grievances,Crop survey delay,D013,Agriculture Department,Agriculture Department - Duty Officer (Demo),3,False,False,MEDIUM,True,Eligible subject to original safeguards,recurring
+C040,Government school facilities and education services,School meal supply,D011,Education Department,Education Department - Duty Officer (Demo),4,False,False,MEDIUM,True,Eligible subject to original safeguards,impact

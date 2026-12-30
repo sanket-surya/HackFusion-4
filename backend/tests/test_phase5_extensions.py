@@ -295,3 +295,38 @@ def test_all_seven_extensions_end_to_end(tmp_path: Path, monkeypatch: pytest.Mon
     with factory() as s:
         em_count = len(s.scalars(select(EmailNotification)).all())
         assert em_count >= 1
+
+
+def test_official_policy_update_zip_datasets_and_invalid_v3_suite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify exact V2/V3/V4 CSV counts, local_rules matching, and all 4 invalid_V3 rejections."""
+    _, client, _ = _build_env(tmp_path, monkeypatch)
+    snaps = {s["version"]: s for s in client.get("/api/extensions/policies").json()}
+    assert snaps["V2"]["rules_json"]["department_count"] == 28
+    assert snaps["V2"]["rules_json"]["category_count"] == 40
+    assert snaps["V2"]["rules_json"]["local_rule_count"] == 160
+    assert snaps["V3"]["rules_json"]["category_count"] == 50
+    assert snaps["V3"]["rules_json"]["local_rule_count"] == 200
+    assert snaps["V4"]["rules_json"]["category_count"] == 60
+    assert snaps["V4"]["rules_json"]["local_rule_count"] == 240
+    assert snaps["V4"]["rules_json"]["policy_case_count"] == 8000
+
+    # Exact (category_id, taluka) local_rules.csv override on V2
+    ev = client.get(
+        "/api/extensions/policies/evaluate",
+        params={"version": "V2", "category_id": "C001", "taluka": "Hadgaon", "confidence": 0.95},
+    ).json()
+    assert ev["local_rule_matched"] is True
+    assert ev["effective_sla_days"] == 3
+    assert ev["human_review_required"] is True
+
+    # All 4 invalid_V3 files must be rejected with exact error details
+    bad = client.get("/api/extensions/policies/validate-invalid-suite").json()
+    assert len(bad) == 4
+    by_name = {item["file"]: item for item in bad}
+    assert all(not item["valid"] and item["error_count"] >= 1 for item in bad)
+    assert "duplicate_category_id" in str(by_name["duplicate_id.csv"]["errors"])
+    assert "unknown_department_id" in str(by_name["unknown_department.csv"]["errors"])
+    assert "unknown_field" in str(by_name["unknown_field.csv"]["errors"])
+    assert "unsafe_auto_closure" in str(by_name["unsafe_closure.csv"]["errors"])

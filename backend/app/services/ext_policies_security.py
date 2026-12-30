@@ -14,6 +14,7 @@ from backend.app.security.auth import ActorContext
 from backend.app.security.prompt_guard import inspect_for_prompt_injection
 from backend.app.services.audit import append_audit_event
 from backend.app.services.cache import get_cache
+from backend.app.services.policy_loader import load_policy_bundle_summary, lookup_local_rule
 
 DEFAULT_SNAPSHOTS: list[dict[str, Any]] = [
     {
@@ -81,19 +82,44 @@ TOOL_ROLE_MATRIX: dict[str, frozenset[str]] = {
 }
 
 
-def ensure_default_policy_snapshots(db: Session) -> None:
-    """Seed V1-V4 policy snapshots idempotently if missing."""
-    existing = {s.version for s in db.scalars(select(PolicySnapshot)).all()}
-    any_active = any(s.is_active for s in db.scalars(select(PolicySnapshot)).all())
-    added = False
+def ensure_default_policy_snapshots(db: Session, *, refresh_metadata: bool = False) -> None:
+    """Seed V1-V4 policy snapshots enriched with exact data/policy_updates/ CSV metadata."""
+    all_rows = {s.version: s for s in db.scalars(select(PolicySnapshot)).all()}
+    any_active = any(s.is_active for s in all_rows.values())
+    changed = False
     for spec in DEFAULT_SNAPSHOTS:
-        if spec["version"] not in existing:
+        ver = spec["version"]
+        rules = dict(spec["rules_json"])
+        bundle = load_policy_bundle_summary(ver) if ver in {"V2", "V3", "V4"} else None
+        if bundle is not None:
+            rules.update({
+                "source_dir": bundle["source_dir"],
+                "department_count": bundle["department_count"],
+                "category_count": bundle["category_count"],
+                "field_count": bundle["field_count"],
+                "local_rule_count": bundle["local_rule_count"],
+                "policy_case_count": bundle["policy_case_count"],
+                "required_fields": bundle["required_fields"],
+                "has_evidence_mode": bundle["has_evidence_mode"],
+                "has_escalation_hours": bundle["has_escalation_hours"],
+            })
+        elif ver == "V1":
+            rules.update({
+                "source_dir": "root CSVs (baseline V1)",
+                "department_count": 20,
+                "category_count": 30,
+                "field_count": 2,
+                "local_rule_count": 0,
+                "policy_case_count": 800,
+            })
+
+        if ver not in all_rows:
             db.add(
                 PolicySnapshot(
-                    version=spec["version"],
+                    version=ver,
                     label=spec["label"],
                     description=spec["description"],
-                    rules_json=spec["rules_json"],
+                    rules_json=rules,
                     is_active=bool(spec["is_active"]) and not any_active,
                     activated_by="SYSTEM_SEED" if (spec["is_active"] and not any_active) else None,
                     activated_at=(
@@ -101,8 +127,11 @@ def ensure_default_policy_snapshots(db: Session) -> None:
                     ),
                 )
             )
-            added = True
-    if added:
+            changed = True
+        elif refresh_metadata or "department_count" not in (all_rows[ver].rules_json or {}):
+            all_rows[ver].rules_json = rules
+            changed = True
+    if changed:
         db.commit()
 
 
@@ -161,10 +190,11 @@ def evaluate_policy_snapshot(
     db: Session,
     *,
     category_id: str | None = None,
+    taluka: str | None = None,
     confidence: float | None = None,
     version: str | None = None,
 ) -> dict[str, Any]:
-    """Evaluate a grievance draft consistently against active or specified snapshot."""
+    """Evaluate a grievance draft consistently against active/specified snapshot & local_rules."""
     snap = (
         db.get(PolicySnapshot, version.strip().upper())
         if version
@@ -176,12 +206,24 @@ def evaluate_policy_snapshot(
     cat = db.get(CategoryMaster, category_id.strip().upper()) if category_id else None
     is_sensitive = bool(cat and (cat.sensitive or cat.identity_hiding))
     base_sla = int(cat.sla_days) if cat else 5
+    local_rule = lookup_local_rule(snap.version, category_id=category_id, taluka=taluka)
     mult = float(rules.get("sla_multiplier", 1.0))
-    effective_sla = max(1, round(base_sla * mult))
+    effective_sla = (
+        local_rule["sla_days"]
+        if (local_rule and local_rule["sla_days"] > 0)
+        else max(1, round(base_sla * mult))
+    )
+    effective_dept = (
+        local_rule["department_id"]
+        if (local_rule and local_rule["department_id"])
+        else (cat.responsible_department_id if cat else None)
+    )
     min_conf = float(rules.get("auto_route_confidence_min", 0.85))
     conf_ok = confidence is not None and confidence >= min_conf
+    rule_review = bool(local_rule and local_rule["require_review"])
     auto_ok = bool(
         not is_sensitive
+        and not rule_review
         and cat
         and cat.auto_resolution_allowed
         and conf_ok
@@ -191,12 +233,15 @@ def evaluate_policy_snapshot(
         "policy_version": snap.version,
         "label": snap.label,
         "required_fields": rules.get("required_fields", ["description", "location"]),
+        "department_id": effective_dept,
         "base_sla_days": base_sla,
         "effective_sla_days": effective_sla,
+        "local_rule_matched": local_rule is not None,
+        "local_rule": local_rule,
         "auto_route_confidence_min": min_conf,
         "sensitive": is_sensitive,
         "auto_resolution_allowed": auto_ok,
-        "human_review_required": is_sensitive or not conf_ok,
+        "human_review_required": is_sensitive or rule_review or not conf_ok,
     }
 
 

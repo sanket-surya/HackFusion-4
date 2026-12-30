@@ -34,6 +34,7 @@ RUN addgroup --system appuser \
 COPY backend ./backend
 COPY scripts ./scripts
 COPY db ./db
+COPY data ./data
 COPY Index.html ./
 COPY ["Frontend civictriage_municipal_services_portal.html", "./"]
 COPY *.csv ./

@@ -46,6 +46,7 @@ from backend.app.services.ext_task_dag import (
     create_task,
     get_grievance_dag,
 )
+from backend.app.services.policy_loader import validate_invalid_v3_suite
 
 router = APIRouter(prefix="/api/extensions", tags=["extensions"])
 
@@ -120,16 +121,27 @@ def get_policies(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
 @router.get("/policies/evaluate")
 def eval_policy(
     category_id: str | None = Query(default=None),
+    taluka: str | None = Query(default=None),
     confidence: float | None = Query(default=None),
     version: str | None = Query(default=None),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     try:
         return evaluate_policy_snapshot(
-            db, category_id=category_id, confidence=confidence, version=version
+            db,
+            category_id=category_id,
+            taluka=taluka,
+            confidence=confidence,
+            version=version,
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.get("/policies/validate-invalid-suite")
+def validate_bad_policy_suite() -> list[dict[str, Any]]:
+    """Run strict policy validator across all 4 supplied invalid_V3 negative-test CSVs."""
+    return validate_invalid_v3_suite()
 
 
 @router.post("/policies/{version}/activate")

@@ -1,0 +1,9 @@
+﻿field_id,prompt,type,constraint
+landmark,Nearest public landmark,text,
+affected_sites,How many sites are affected?,integer,1..100
+recurring,Has this happened before?,boolean,
+impact,How widespread is the issue?,enum,single|street|area|district
+time_band,When did it occur?,enum,morning|afternoon|night
+access_blocked,Is access blocked?,boolean,
+days_seen,How many days has it persisted?,integer,1..365
+channel,Preferred reply channel,enum,portal|sms|email
