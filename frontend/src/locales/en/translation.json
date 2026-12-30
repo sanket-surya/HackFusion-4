@@ -363,5 +363,10 @@
   "chatError": "Assistant could not respond right now.",
   "chatSafetyFlag": "Safety guardrail triggered",
   "chatRedactedFlag": "Protected record — restricted",
-  "trackingContext": "Tracking context"
+  "trackingContext": "Tracking context",
+  "emailNotifications": "Email notifications",
+  "emailEnabledLabel": "Receive email notifications",
+  "emailStatusUpdatesLabel": "Grievance submission, assignment & status updates",
+  "emailEscalationsLabel": "SLA reminders & escalation alerts",
+  "noEmailRecords": "No email delivery records yet."
 }

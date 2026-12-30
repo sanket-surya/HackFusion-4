@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -16,6 +18,7 @@ from backend.app.security.auth import (
     require_officer,
 )
 from backend.app.services.cache import get_cache
+from backend.app.services.email_notifications import notify_grievance_event
 from backend.app.services.redaction import REDACTED_TEXT
 from backend.app.services.work_orders import issue_simulated_work_order
 
@@ -121,6 +124,15 @@ def create_work_order(
     wo = db.get(WorkOrder, work_order_id)
     if wo is None:
         raise HTTPException(status_code=500, detail="Work order failed to persist.")
+    try:
+        notify_grievance_event(
+            grievance_id=grievance.grievance_id,
+            citizen_event="STATUS_CHANGED",
+            officer_event="WORK_ORDER_CREATED",
+            event_version=f"wo:{wo.work_order_id}",
+        )
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Work-order email hook skipped: %s", exc)
     return WorkOrderOut(
         work_order_id=wo.work_order_id,
         grievance_id=wo.grievance_id,

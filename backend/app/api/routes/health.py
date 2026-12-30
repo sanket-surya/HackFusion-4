@@ -192,6 +192,11 @@ def health_check(db: Session = Depends(get_db)) -> dict[str, object]:
         "mode": "local_deterministic_384",
         "dim": settings.embedding_dim,
     }
+    email_status: dict[str, object] = {
+        "status": "ok" if settings.active_email_mode != "disabled" else "disabled",
+        "provider": settings.active_email_mode,
+        "configured": settings.active_email_mode != "disabled",
+    }
 
     # Aggregate overall status
     overall = "ok"
@@ -234,6 +239,7 @@ def health_check(db: Session = Depends(get_db)) -> dict[str, object]:
             "langfuse": lf_status,
             "sla_monitor": sla_mon_status,
             "sensitive_classifier": ml_status,
+            "email": email_status,
         },
         "deployment_readiness": {
             "app_env": settings.app_env,

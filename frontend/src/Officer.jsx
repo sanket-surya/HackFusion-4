@@ -15,7 +15,7 @@ import { useStore } from './store'
 import { useAuth } from './auth'
 import { AreaMap } from './Illustrations'
 import {
-  aiApi, authApi, catalogApi, grievancesApi, opsApi, reviewApi, workOrdersApi,
+  aiApi, authApi, catalogApi, emailNotifApi, grievancesApi, opsApi, reviewApi, workOrdersApi,
 } from './services/api'
 
 const baseGroups = [
@@ -1088,16 +1088,36 @@ export function UsersAdmin() {
 
 export function Audit() {
   const { t, i18n } = useTranslation()
+  const { isAdmin } = useAuth()
+  const { setNotice } = useStore()
   const [tab, setTab] = useState('audit')
   const [logs, setLogs] = useState([])
   const [traces, setTraces] = useState([])
   const [notifs, setNotifs] = useState([])
+  const [emails, setEmails] = useState([])
+  const [emailStatus, setEmailStatus] = useState(null)
+
+  const loadEmails = useCallback(() => {
+    emailNotifApi.list({ limit: 50 }).then(setEmails).catch(() => {})
+    if (isAdmin) emailNotifApi.status().then(setEmailStatus).catch(() => {})
+  }, [isAdmin])
 
   useEffect(() => {
     opsApi.auditLogs({ limit: 100 }).then(setLogs).catch(() => {})
     opsApi.traces(25).then(setTraces).catch(() => {})
     opsApi.notifications({ limit: 50 }).then(setNotifs).catch(() => {})
-  }, [])
+    loadEmails()
+  }, [loadEmails])
+
+  async function retryEmail(id) {
+    try {
+      const res = await emailNotifApi.retry(id)
+      setNotice(`Retry result: ${res.delivery_status}`)
+      loadEmails()
+    } catch (err) {
+      setNotice(err?.detail || 'Retry failed.')
+    }
+  }
 
   return (
     <>
@@ -1106,6 +1126,7 @@ export function Audit() {
         <button className={tab === 'audit' ? 'selected' : ''} onClick={() => setTab('audit')}>{t('audit')}</button>
         <button className={tab === 'traces' ? 'selected' : ''} onClick={() => setTab('traces')}>Traces</button>
         <button className={tab === 'notifs' ? 'selected' : ''} onClick={() => setTab('notifs')}>Notifications</button>
+        <button className={tab === 'emails' ? 'selected' : ''} onClick={() => setTab('emails')}>{t('emailNotifications')}</button>
       </div>
       <section className="panel stack">
         {tab === 'audit' && (logs.length ? logs.map(a => (
@@ -1126,6 +1147,39 @@ export function Audit() {
             <small>{formatDate(n.created_at, i18n.language)}</small>
           </div>
         )) : <Empty />)}
+        {tab === 'emails' && (
+          <>
+            {emailStatus && (
+              <div className="demo-note">
+                <strong>Provider:</strong> {emailStatus.provider} · {emailStatus.configured ? 'Configured' : 'Disabled'} · Max retries: {emailStatus.max_retries}
+              </div>
+            )}
+            {emails.length ? (
+              <div className="table-wrap">
+                <table>
+                  <thead><tr><th>Event</th><th>Recipient</th><th>Grievance</th><th>Status</th><th>Attempts</th><th>Note</th><th></th></tr></thead>
+                  <tbody>
+                    {emails.map(em => (
+                      <tr key={em.id}>
+                        <td>{em.event_type}</td>
+                        <td>{em.recipient_email}</td>
+                        <td>{em.grievance_id || '—'}</td>
+                        <td><Badge value={em.delivery_status} /></td>
+                        <td>{em.attempt_count}</td>
+                        <td>{em.last_error || em.subject}</td>
+                        <td>
+                          {isAdmin && em.delivery_status === 'FAILED' && (
+                            <Button variant="secondary" onClick={() => retryEmail(em.id)}>{t('retry')}</Button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : <Empty text={t('noEmailRecords')} />}
+          </>
+        )}
       </section>
     </>
   )

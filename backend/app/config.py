@@ -82,6 +82,30 @@ class Settings(BaseSettings):
     sensitive_classifier_threshold: float | None = Field(default=None, ge=0.05, le=0.95)
     sensitive_classifier_path: str = "backend/app/ml/artifacts/sensitive_classifier.joblib"
 
+    # Email notifications (SMTP / Resend API / console / disabled)
+    email_provider: str = "disabled"
+    smtp_host: str = ""
+    smtp_port: int = Field(default=587, ge=1, le=65535)
+    smtp_username: str = ""
+    smtp_password: str = ""
+    smtp_use_tls: bool = True
+    resend_api_key: str = ""
+    email_from: str = "noreply@sutra-ai.local"
+    email_from_name: str = "Sutra AI Grievance Service"
+    email_max_retries: int = Field(default=3, ge=1, le=10)
+    email_rate_limit_per_minute: int = Field(default=30, ge=1, le=1000)
+
+    @property
+    def active_email_mode(self) -> str:
+        provider = self.email_provider.strip().lower()
+        if provider == "smtp" and self.smtp_host.strip():
+            return "smtp"
+        if provider == "resend" and self.resend_api_key.strip():
+            return "resend"
+        if provider == "console":
+            return "console"
+        return "disabled"
+
     @field_validator("sensitive_classifier_threshold", mode="before")
     @classmethod
     def _empty_threshold_to_none(cls, value: object) -> object:

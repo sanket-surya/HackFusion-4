@@ -15,6 +15,7 @@ from backend.app.api.routes.audit import router as audit_router
 from backend.app.api.routes.auth import router as auth_router
 from backend.app.api.routes.catalog import router as catalog_router
 from backend.app.api.routes.chat import router as chat_router
+from backend.app.api.routes.email_notifications import router as email_notifications_router
 from backend.app.api.routes.grievances import router as grievances_router
 from backend.app.api.routes.health import router as health_router
 from backend.app.api.routes.intake import router as intake_router
@@ -100,6 +101,7 @@ def create_app() -> FastAPI:
     app.include_router(traces_router)
     app.include_router(translation_router)
     app.include_router(chat_router)
+    app.include_router(email_notifications_router)
 
     dist_dir = Path(__file__).resolve().parents[2] / "frontend" / "dist"
     assets_dir = dist_dir / "assets"

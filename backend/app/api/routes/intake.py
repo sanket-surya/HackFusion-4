@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
@@ -25,6 +27,7 @@ from backend.app.schemas.intake import (
     VoiceIntakeResponse,
 )
 from backend.app.security.auth import ActorContext, get_actor_context
+from backend.app.services.email_notifications import notify_grievance_event
 from backend.app.services.grievance_presenter import (
     build_citizen_status_out,
     build_grievance_out,
@@ -99,6 +102,19 @@ def submit_grievance(
     row = db.get(Grievance, final_state["grievance_id"])
     if row is None:
         raise HTTPException(status_code=500, detail="Grievance state failed to persist.")
+
+    try:
+        is_prot = bool(row.sensitive or row.identity_hiding)
+        notify_grievance_event(
+            grievance_id=row.grievance_id,
+            citizen_event="GRIEVANCE_SUBMITTED",
+            officer_event="SENSITIVE_REVIEW_ALERT" if is_prot else "OFFICER_ASSIGNED",
+            admin_event="ADMIN_SENSITIVE_ALERT" if is_prot else None,
+            event_version="submit",
+            settings=get_settings(),
+        )
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Intake submission email hook skipped: %s", exc)
 
     submit_role = "citizen_owner" if actor.role == "citizen" else actor.role
     return build_grievance_out(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from datetime import UTC, datetime
 from uuid import uuid4
@@ -45,6 +46,7 @@ from backend.app.services.attachments import (
 )
 from backend.app.services.audit import append_audit_event
 from backend.app.services.cache import get_cache
+from backend.app.services.email_notifications import notify_grievance_event
 from backend.app.services.grievance_lifecycle import (
     ALLOWED_STATUS_VALUES,
     find_pending_review_item,
@@ -195,6 +197,16 @@ def assign_grievance_department(
     db.commit()
     get_cache().invalidate_prefix("hotspots:")
     db.refresh(row)
+    try:
+        notify_grievance_event(
+            grievance_id=row.grievance_id,
+            citizen_event="DEPARTMENT_ASSIGNED",
+            officer_event="OFFICER_REASSIGNED",
+            event_version=f"assign:{dept.department_id}:{uuid4().hex[:6]}",
+            settings=get_settings(),
+        )
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Email hook skipped: %s", exc)
     return build_grievance_out(db, row, viewer_role=actor.role)
 
 
@@ -385,6 +397,17 @@ def update_grievance_status(
         db.commit()
         get_cache().invalidate_prefix("hotspots:")
         db.refresh(row)
+        try:
+            notify_grievance_event(
+                grievance_id=row.grievance_id,
+                citizen_event="DISPUTE_SUBMITTED",
+                officer_event="ESCALATION_ALERT",
+                admin_event="ADMIN_CRITICAL_ESCALATION",
+                event_version=f"dispute:{uuid4().hex[:6]}",
+                settings=get_settings(),
+            )
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Dispute email hook skipped: %s", exc)
         return build_grievance_out(db, row, viewer_role=role)
 
     # All non-dispute lifecycle transitions require an authorised officer
@@ -425,6 +448,28 @@ def update_grievance_status(
     db.commit()
     get_cache().invalidate_prefix("hotspots:")
     db.refresh(row)
+    try:
+        c_ev = (
+            "GRIEVANCE_RESOLVED"
+            if requested_status in {"RESOLVED", "CLOSED"}
+            else "GRIEVANCE_REOPENED"
+            if requested_status == "REOPENED_ESCALATED"
+            else "STATUS_CHANGED"
+        )
+        a_ev = (
+            "ADMIN_CRITICAL_ESCALATION"
+            if "ESCALATED" in requested_status
+            else None
+        )
+        notify_grievance_event(
+            grievance_id=row.grievance_id,
+            citizen_event=c_ev,
+            admin_event=a_ev,
+            event_version=f"status:{requested_status}:{uuid4().hex[:6]}",
+            settings=get_settings(),
+        )
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Email hook skipped: %s", exc)
     return build_grievance_out(db, row, viewer_role=role)
 
 

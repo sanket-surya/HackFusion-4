@@ -363,5 +363,10 @@
   "chatError": "सहाय्यक सध्या उत्तर देऊ शकला नाही.",
   "chatSafetyFlag": "सुरक्षा नियम सक्रिय झाला",
   "chatRedactedFlag": "संरक्षित नोंद — मर्यादित",
-  "trackingContext": "तक्रार संदर्भ"
+  "trackingContext": "तक्रार संदर्भ",
+  "emailNotifications": "ईमेल सूचना",
+  "emailEnabledLabel": "ईमेल सूचना मिळवा",
+  "emailStatusUpdatesLabel": "तक्रार नोंद, नेमणूक आणि स्थिती अपडेट",
+  "emailEscalationsLabel": "मुदत स्मरणपत्रे आणि वरिष्ठ स्तरावरील सूचना",
+  "noEmailRecords": "अजून कोणतेही ईमेल वितरण अभिलेख नाहीत."
 }

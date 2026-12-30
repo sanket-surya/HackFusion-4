@@ -528,3 +528,54 @@ class GrievanceAssignment(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now
     )
+
+
+class EmailNotification(Base):
+    """Event-driven email delivery log with idempotency, retries, and redacted errors."""
+
+    __tablename__ = "email_notifications"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    idempotency_key: Mapped[str] = mapped_column(
+        String(160), nullable=False, unique=True, index=True
+    )
+    recipient_email: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    recipient_user_id: Mapped[str | None] = mapped_column(
+        String(64), nullable=True, index=True
+    )
+    recipient_role: Mapped[str] = mapped_column(String(32), nullable=False, default="citizen")
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    grievance_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    language: Mapped[str] = mapped_column(String(16), nullable=False, default="en")
+    subject: Mapped[str] = mapped_column(String(255), nullable=False)
+    is_sensitive: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    provider: Mapped[str] = mapped_column(String(32), nullable=False, default="disabled")
+    delivery_status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="PENDING", index=True
+    )
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+    last_attempted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class NotificationPreference(Base):
+    """Per-user email notification preferences and preferred language."""
+
+    __tablename__ = "notification_preferences"
+
+    user_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("users.user_id"), primary_key=True
+    )
+    email_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    status_updates: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    sla_and_escalations: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    language: Mapped[str] = mapped_column(String(16), nullable=False, default="en")
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
+    )

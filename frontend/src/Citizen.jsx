@@ -14,7 +14,7 @@ import { CityIllustration } from './Illustrations'
 import { ChatWidget } from './ChatWidget'
 import { useStore } from './store'
 import { useAuth } from './auth'
-import { aiApi, catalogApi, grievancesApi, intakeApi } from './services/api'
+import { aiApi, catalogApi, emailNotifApi, grievancesApi, intakeApi } from './services/api'
 
 export function CitizenLayout({ children }) {
   const { t } = useTranslation()
@@ -667,7 +667,24 @@ export function Drafts() {
   const { drafts, setDrafts, queue, setQueue, online, setNotice } = useStore()
   const [syncing, setSyncing] = useState(false)
   const [syncError, setSyncError] = useState('')
+  const [prefs, setPrefs] = useState(null)
+  const [emailLog, setEmailLog] = useState([])
   const navigate = useNavigate()
+
+  useEffect(() => {
+    emailNotifApi.getPreferences().then(setPrefs).catch(() => {})
+    emailNotifApi.list({ limit: 15 }).then(setEmailLog).catch(() => {})
+  }, [])
+
+  async function savePrefs(patch) {
+    try {
+      const updated = await emailNotifApi.updatePreferences(patch)
+      setPrefs(updated)
+      setNotice('Notification preferences updated.')
+    } catch (err) {
+      setNotice(err?.detail || 'Could not update preferences.')
+    }
+  }
 
   async function sync() {
     if (!online || !queue.length) return
@@ -721,6 +738,32 @@ export function Drafts() {
           {syncing ? <Loader2 size={17} className="spin" /> : <CheckCircle2 size={17} />}
           {t('sync')}
         </Button>
+      </section>
+
+      <section className="panel stack">
+        <h2>{t('emailNotifications')}</h2>
+        {prefs && (
+          <div className="stack-sm">
+            <label className="check-inline">
+              <input type="checkbox" checked={prefs.email_enabled} onChange={e => savePrefs({ email_enabled: e.target.checked })} />
+              {t('emailEnabledLabel')}
+            </label>
+            <label className="check-inline">
+              <input type="checkbox" checked={prefs.status_updates} disabled={!prefs.email_enabled} onChange={e => savePrefs({ status_updates: e.target.checked })} />
+              {t('emailStatusUpdatesLabel')}
+            </label>
+            <label className="check-inline">
+              <input type="checkbox" checked={prefs.sla_and_escalations} disabled={!prefs.email_enabled} onChange={e => savePrefs({ sla_and_escalations: e.target.checked })} />
+              {t('emailEscalationsLabel')}
+            </label>
+          </div>
+        )}
+        {emailLog.length ? emailLog.map(n => (
+          <div className="detail-line" key={n.id}>
+            <span><strong>{n.event_type.replace(/_/g, ' ')}</strong>{n.grievance_id ? ` · ${n.grievance_id}` : ''}<small>{n.subject}</small></span>
+            <Badge value={n.delivery_status} />
+          </div>
+        )) : <p>{t('noEmailRecords')}</p>}
       </section>
     </div>
   )

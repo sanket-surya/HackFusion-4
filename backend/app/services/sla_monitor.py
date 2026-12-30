@@ -24,6 +24,7 @@ from backend.app.db.models import CategoryMaster, Grievance
 from backend.app.db.session import system_rls_context
 from backend.app.services.audit import append_audit_event
 from backend.app.services.cache import get_cache
+from backend.app.services.email_notifications import notify_grievance_event
 from backend.app.services.sla import calculate_sla_status
 
 logger = logging.getLogger(__name__)
@@ -72,6 +73,7 @@ def _run_sla_monitor_tick(
     """Single monitor tick — called by APScheduler every 15 minutes."""
     now = datetime.now(UTC)
     checked = updated = overdue = 0
+    escalated_events: list[tuple[str, str]] = []
 
     try:
         with session_factory() as session, system_rls_context(session):
@@ -124,11 +126,25 @@ def _run_sla_monitor_tick(
                         tool_name="sla_monitor",
                         tool_result=f"ESCALATED:{old_risk}->{new_risk}",
                     )
+                    escalated_events.append((grv.grievance_id, new_risk))
                     updated += 1
 
             if updated > 0:
                 session.commit()
                 get_cache().invalidate_prefix("hotspots:", settings=settings)
+
+        for gid, risk in escalated_events:
+            try:
+                notify_grievance_event(
+                    grievance_id=gid,
+                    officer_event="SLA_REMINDER",
+                    admin_event="ADMIN_CRITICAL_ESCALATION" if risk == "OVERDUE" else None,
+                    event_version=f"sla:{risk}",
+                    session_factory=session_factory,
+                    settings=settings,
+                )
+            except Exception as exc:
+                logger.warning("SLA escalation email hook skipped: %s", exc)
 
         logger.info(
             "SLA monitor tick: checked=%d updated=%d overdue=%d", checked, updated, overdue

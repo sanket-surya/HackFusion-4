@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -10,6 +12,7 @@ from backend.app.db.models import Grievance, ReviewQueueItem
 from backend.app.db.session import get_actor_db
 from backend.app.schemas.review import ReviewActionRequest, ReviewQueueItemOut
 from backend.app.security.auth import ActorContext, get_actor_context, require_officer
+from backend.app.services.email_notifications import notify_grievance_event
 from backend.app.services.grievance_lifecycle import (
     VALID_REVIEW_ACTIONS,
     ReviewConflictError,
@@ -131,6 +134,23 @@ def act_on_review_item(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
+        action_key = payload.action.strip().upper()
+        c_ev = {
+            "APPROVE": "DEPARTMENT_ASSIGNED",
+            "OVERRIDE": "DEPARTMENT_ASSIGNED",
+            "REQUEST_INFO": "INFO_REQUESTED",
+            "ESCALATE": "GRIEVANCE_ESCALATED",
+        }.get(action_key, "STATUS_CHANGED")
+        notify_grievance_event(
+            grievance_id=grievance.grievance_id,
+            citizen_event=c_ev,
+            officer_event="ESCALATION_ALERT" if action_key == "ESCALATE" else None,
+            admin_event="ADMIN_CRITICAL_ESCALATION" if action_key == "ESCALATE" else None,
+            event_version=f"review:{item.id}:{action_key}",
+        )
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Review action email hook skipped: %s", exc)
     return _to_out(item, grievance)
 
 

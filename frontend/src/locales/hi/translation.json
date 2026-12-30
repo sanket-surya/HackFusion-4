@@ -363,5 +363,10 @@
   "chatError": "सहायक अभी उत्तर नहीं दे सका।",
   "chatSafetyFlag": "सुरक्षा नियम सक्रिय हुआ",
   "chatRedactedFlag": "संरक्षित रिकॉर्ड — सीमित",
-  "trackingContext": "शिकायत संदर्भ"
+  "trackingContext": "शिकायत संदर्भ",
+  "emailNotifications": "ईमेल सूचनाएँ",
+  "emailEnabledLabel": "ईमेल सूचनाएँ प्राप्त करें",
+  "emailStatusUpdatesLabel": "शिकायत दर्ज, आवंटन और स्थिति अपडेट",
+  "emailEscalationsLabel": "समयसीमा अनुस्मारक और वरिष्ठ स्तर के अलर्ट",
+  "noEmailRecords": "अभी कोई ईमेल वितरण रिकॉर्ड नहीं है।"
 }

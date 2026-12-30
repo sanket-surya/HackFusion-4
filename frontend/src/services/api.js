@@ -226,3 +226,13 @@ export const aiApi = {
   chat: payload => apiFetch('/api/chat', { method: 'POST', body: payload }),
   translate: payload => apiFetch('/api/translate', { method: 'POST', body: payload }),
 }
+
+export const emailNotifApi = {
+  list: (params = {}) => apiFetch(`/api/email-notifications${buildQuery(params)}`),
+  getPreferences: () => apiFetch('/api/email-notifications/preferences'),
+  updatePreferences: payload =>
+    apiFetch('/api/email-notifications/preferences', { method: 'PUT', body: payload }),
+  status: () => apiFetch('/api/email-notifications/status'),
+  retry: id =>
+    apiFetch(`/api/email-notifications/${encodeURIComponent(id)}/retry`, { method: 'POST' }),
+}

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime
 from typing import Any
 
@@ -27,6 +28,7 @@ from backend.app.services.auth_service import (
     serialize_user,
     update_user_account,
 )
+from backend.app.services.email_notifications import notify_user_registered
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
@@ -70,6 +72,15 @@ def register_citizen(
         role="citizen",
     )
     settings = get_settings()
+    try:
+        notify_user_registered(
+            user.user_id,
+            user.email,
+            user.full_name,
+            settings=settings,
+        )
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Registration email hook skipped: %s", exc)
     token_data: dict[str, Any] = {}
     if settings.resolved_jwt_secret:
         token, expires_in, _ = create_access_token(user, settings=settings)
