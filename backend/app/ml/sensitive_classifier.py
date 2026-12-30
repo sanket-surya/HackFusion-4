@@ -79,6 +79,38 @@ class ClassifierCompatibilityError(RuntimeError):
     """Raised when the sensitive-case classifier artifact is incompatible with runtime sklearn."""
 
 
+_NEGATION_DISCLAIMER_RE = re.compile(
+    r"\b(?:"
+    r"(?:not|never|no|isn't|isnt|wasn't|wasnt|aren't|arent)\s+"
+    r"(?:a\s+|an\s+|any\s+|about\s+|related\s+to\s+)?"
+    r"(?:women\s+safety|harassment|child\s+safety|abuse|threat|assault|electrical\s+hazard|"
+    r"exposed\s+wire|confidential\s+medical|safety|sensitive)"
+    r"(?:\s+(?:issue|concern|case|matter|problem|complaint|incident|risk))?"
+    r")",
+    re.IGNORECASE,
+)
+_DEVANAGARI_NEGATION_RE = re.compile(
+    r"(?:महिला\s+सुरक्षा|छेडछाड|बाल\s+सुरक्षा|धमकी|उघड्या\s+तारा)\s*"
+    r"(?:समस्या|तक्रार|प्रकरण|विषय|मामला)?\s*(?:नाही|नहीं)(?:\s+आहे|\s+है)?",
+)
+_CLAUSE_SPLIT_RE = re.compile(r"[.!?;।\n]+|\b(?:but|however|yet|though)\b|पण|परंतु|लेकिन", re.I)
+
+
+def _strip_explicit_negated_sensitive_clauses(text: str) -> tuple[str, bool]:
+    """Remove only explicitly negated sensitive disclaimer clauses, preserving all other text."""
+    raw = str(text or "")
+    changed = False
+    kept_parts: list[str] = []
+    for part in _CLAUSE_SPLIT_RE.split(raw):
+        cleaned = _NEGATION_DISCLAIMER_RE.sub("", part)
+        cleaned = _DEVANAGARI_NEGATION_RE.sub("", cleaned).strip(" ,:-")
+        if cleaned != part.strip(" ,:-"):
+            changed = True
+        if cleaned:
+            kept_parts.append(cleaned)
+    return ". ".join(kept_parts).strip(), changed
+
+
 @dataclass(frozen=True)
 class SensitivePrediction:
     """Result from the dedicated trained sensitive-case ML classifier."""
@@ -425,9 +457,29 @@ def predict_sensitivity(
         )
 
     nb_prob = float(pipeline.predict_proba([prepared])[0, 1])
+    is_sensitive = nb_prob >= threshold
+
+    # Recall-first negation guard: only suppress if an explicit negated disclaimer
+    # (e.g. "not a women safety issue") accounts for the score and remaining text is routine.
+    if is_sensitive:
+        residual_raw, had_negation = _strip_explicit_negated_sensitive_clauses(text)
+        if had_negation:
+            if not residual_raw:
+                nb_prob = 0.0
+                is_sensitive = False
+            else:
+                residual_prepared = prepare_sensitive_text(
+                    residual_raw, place_regex=bundle.get("_place_regex")
+                )
+                if residual_prepared:
+                    residual_prob = float(pipeline.predict_proba([residual_prepared])[0, 1])
+                    if residual_prob < threshold:
+                        nb_prob = residual_prob
+                        is_sensitive = False
+
     prob_rounded = round(max(0.0, min(1.0, nb_prob)), 4)
     return SensitivePrediction(
-        is_sensitive=nb_prob >= threshold,
+        is_sensitive=is_sensitive,
         probability=prob_rounded,
         threshold=threshold,
         model_name=nb_name,

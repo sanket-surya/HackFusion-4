@@ -72,6 +72,33 @@ def test_routine_complaints_stay_below_sensitive_threshold(routine_text: str) ->
 
 
 @pytest.mark.parametrize(
+    "negated_routine",
+    [
+        "This is not a women safety issue, just a broken streetlight near the bus stop.",
+        "There is no harassment concern here; garbage was not collected for 3 days.",
+        "Not related to child safety — deep pothole on main road needs repair.",
+        "ही महिला सुरक्षा समस्या नाही, फक्त रस्त्यावर खड्डा आहे.",
+    ],
+)
+def test_negated_sensitive_disclaimer_does_not_false_positive(negated_routine: str) -> None:
+    pred = predict_sensitivity(negated_routine)
+    assert pred.model_loaded is True
+    assert pred.is_sensitive is False
+    assert pred.probability < pred.threshold
+
+
+def test_mixed_negation_with_real_hazard_stays_flagged() -> None:
+    mixed = (
+        "This is not a women safety issue, but a live high voltage electric wire "
+        "is hanging dangerously above children."
+    )
+    pred = predict_sensitivity(mixed)
+    assert pred.model_loaded is True
+    assert pred.is_sensitive is True
+    assert pred.probability >= pred.threshold
+
+
+@pytest.mark.parametrize(
     "sensitive_text",
     [
         "A woman is being followed and harassed near the market every evening.",
