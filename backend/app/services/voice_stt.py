@@ -94,7 +94,7 @@ def transcribe_voice_complaint(
             payload = resp.json()
             transcript = str(payload.get("transcript") or "").strip()
             if len(transcript) < 3:
-                raise RuntimeError("Empty transcript returned by Sarvam STT.")
+                return "", language, "sarvam_empty"
             raw_lang = str(payload.get("language_code") or "").strip().lower()
             inferred_lang = raw_lang.split("-")[0] if raw_lang else language
             detected = detect_language(
@@ -108,7 +108,14 @@ def transcribe_voice_complaint(
                 _sarvam_transcribe, fallback=None
             )
             if sarvam_res is not None:
+                if sarvam_res[2] == "sarvam_empty":
+                    raise ValueError(
+                        "No clear speech detected in the recording. "
+                        "Please speak clearly and try again."
+                    )
                 return sarvam_res
+        except ValueError:
+            raise
         except Exception as exc:
             logger.warning(
                 "Sarvam STT failed/open, attempting fallback (%s)",

@@ -352,11 +352,16 @@ export function ComplaintForm() {
       chunksRef.current = []
       const mimeType = MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : 'audio/wav'
       const recorder = new MediaRecorder(stream, { mimeType })
+      const startedAt = Date.now()
       recorder.ondataavailable = ev => { if (ev.data.size > 0) chunksRef.current.push(ev.data) }
       recorder.onstop = async () => {
         stream.getTracks().forEach(tr => tr.stop())
+        const durationMs = Date.now() - startedAt
         const blob = new Blob(chunksRef.current, { type: mimeType })
-        if (blob.size < 100) { setError(t('voiceFailed')); return }
+        if (durationMs < 800 || blob.size < 2000) {
+          setError('Recording too short — please hold/speak for at least 1 second and try again.')
+          return
+        }
         setBusy(true)
         setError('')
         try {
@@ -370,10 +375,15 @@ export function ComplaintForm() {
             taluka_hint: form.taluka.trim() || undefined,
             locality_hint: form.locality.trim() || undefined,
           })
+          const transcript = String(res.transcribed_text || '').trim()
+          if (!transcript || transcript.length < 3) {
+            setError('No clear speech detected — please speak clearly and try again.')
+            return
+          }
           setAiDraft(res)
           setForm(f => ({
             ...f,
-            description: res.transcribed_text || res.original_text || f.description,
+            description: transcript,
             summary: res.description || f.summary,
             category_id: res.category_id || '',
             department_id: res.department_id || '',

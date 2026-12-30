@@ -667,12 +667,6 @@ export function Dependencies() {
             <Button type="submit"><Plus size={16} />{t('save')}</Button>
           </form>
         )}
-        {tab === 'security' && (secEvents.length ? secEvents.map(se => (
-          <div className="detail-line" key={se.id}>
-            <span><strong>{se.event_type}</strong> · {se.action_taken} · {se.summary}</span>
-            <Badge value={se.severity} />
-          </div>
-        )) : <Empty />)}
       </section>
 
       <section className="panel stack">
@@ -722,12 +716,6 @@ export function Dependencies() {
             )}
           </>
         )}
-        {tab === 'security' && (secEvents.length ? secEvents.map(se => (
-          <div className="detail-line" key={se.id}>
-            <span><strong>{se.event_type}</strong> · {se.action_taken} · {se.summary}</span>
-            <Badge value={se.severity} />
-          </div>
-        )) : <Empty />)}
       </section>
 
       <section className="panel stack">
@@ -1323,7 +1311,14 @@ export function Audit() {
         {tab === 'traces' && (traces.length ? traces.map(tr => (
           <div className="detail-line" key={tr.trace_id}>
             <span><strong>{tr.trace_id}</strong> · {tr.grievance_id || '—'} · {tr.spans?.length || 0} spans</span>
-            <small>{formatDate(tr.timestamp, i18n.language)}</small>
+            <div className="button-row">
+              <small>{formatDate(tr.timestamp, i18n.language)}</small>
+              {tr.langfuse_url && (
+                <a className="text-link" href={tr.langfuse_url} target="_blank" rel="noopener noreferrer">
+                  Open in Langfuse <ArrowUpRight size={14} />
+                </a>
+              )}
+            </div>
           </div>
         )) : <Empty />)}
         {tab === 'notifs' && (notifs.length ? notifs.map(n => (
