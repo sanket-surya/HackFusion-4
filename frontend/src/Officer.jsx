@@ -1161,9 +1161,14 @@ export function Policy() {
                 {isAdmin && !sn.is_active && (
                   <Button variant="secondary" onClick={async () => {
                     try {
-                      await extensionsApi.activatePolicy(sn.version)
+                      const updated = await extensionsApi.activatePolicy(sn.version)
+                      setSnapshots(prev => prev.map(item => ({
+                        ...item,
+                        is_active: item.version === updated.version,
+                        activated_by: item.version === updated.version ? updated.activated_by : item.activated_by,
+                        activated_at: item.version === updated.version ? updated.activated_at : item.activated_at,
+                      })))
                       setNotice(`Policy ${sn.version} activated live.`)
-                      load()
                     } catch (err) {
                       setNotice(err?.detail || 'Activation failed.')
                     }

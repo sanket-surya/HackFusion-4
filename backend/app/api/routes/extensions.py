@@ -37,7 +37,7 @@ from backend.app.services.ext_evidence_offline import (
 from backend.app.services.ext_policies_security import (
     activate_policy_snapshot,
     evaluate_policy_snapshot,
-    list_policy_snapshots,
+    list_policy_snapshots_cached,
     validate_tool_permission,
 )
 from backend.app.services.ext_task_dag import (
@@ -103,19 +103,7 @@ class EscalateRequest(BaseModel):
 
 @router.get("/policies")
 def get_policies(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
-    rows = list_policy_snapshots(db)
-    return [
-        {
-            "version": s.version,
-            "label": s.label,
-            "description": s.description,
-            "rules_json": s.rules_json,
-            "is_active": s.is_active,
-            "activated_by": s.activated_by,
-            "activated_at": s.activated_at,
-        }
-        for s in rows
-    ]
+    return list_policy_snapshots_cached(db)
 
 
 @router.get("/policies/evaluate")

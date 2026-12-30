@@ -85,6 +85,12 @@ TOOL_ROLE_MATRIX: dict[str, frozenset[str]] = {
 def ensure_default_policy_snapshots(db: Session, *, refresh_metadata: bool = False) -> None:
     """Seed V1-V4 policy snapshots enriched with exact data/policy_updates/ CSV metadata."""
     all_rows = {s.version: s for s in db.scalars(select(PolicySnapshot)).all()}
+    if not refresh_metadata and all(
+        spec["version"] in all_rows
+        and "department_count" in (all_rows[spec["version"]].rules_json or {})
+        for spec in DEFAULT_SNAPSHOTS
+    ):
+        return
     any_active = any(s.is_active for s in all_rows.values())
     changed = False
     for spec in DEFAULT_SNAPSHOTS:
@@ -140,6 +146,28 @@ def list_policy_snapshots(db: Session) -> list[PolicySnapshot]:
     return list(db.scalars(select(PolicySnapshot).order_by(PolicySnapshot.version)).all())
 
 
+def list_policy_snapshots_cached(db: Session) -> list[dict[str, Any]]:
+    """Return cached serialized V1-V4 snapshots; invalidated instantly on activate/rollback."""
+    db_scope = str(db.get_bind().url) if db.get_bind() is not None else "default"
+    cache_key = f"policies:list:{db_scope}"
+
+    def _load() -> list[dict[str, Any]]:
+        return [
+            {
+                "version": s.version,
+                "label": s.label,
+                "description": s.description,
+                "rules_json": s.rules_json,
+                "is_active": s.is_active,
+                "activated_by": s.activated_by,
+                "activated_at": s.activated_at.isoformat() if s.activated_at else None,
+            }
+            for s in list_policy_snapshots(db)
+        ]
+
+    return get_cache().get_or_compute(cache_key, ttl_seconds=300, compute=_load)
+
+
 def get_active_policy_snapshot(db: Session) -> PolicySnapshot:
     ensure_default_policy_snapshots(db)
     active = db.scalars(
@@ -160,12 +188,15 @@ def activate_policy_snapshot(
     action_label: str = "POLICY_SNAPSHOT_ACTIVATED",
 ) -> PolicySnapshot:
     """Activate or roll back to a versioned policy snapshot without restart."""
-    ensure_default_policy_snapshots(db)
     ver = version.strip().upper()
-    target = db.get(PolicySnapshot, ver)
+    snaps = {s.version: s for s in db.scalars(select(PolicySnapshot)).all()}
+    if ver not in snaps:
+        ensure_default_policy_snapshots(db)
+        snaps = {s.version: s for s in db.scalars(select(PolicySnapshot)).all()}
+    target = snaps.get(ver)
     if target is None:
         raise LookupError(f"Policy snapshot '{ver}' not found.")
-    for snap in db.scalars(select(PolicySnapshot)).all():
+    for snap in snaps.values():
         snap.is_active = snap.version == ver
     target.activated_by = actor.user_id
     target.activated_at = datetime.now(UTC)
@@ -181,6 +212,7 @@ def activate_policy_snapshot(
     )
     db.commit()
     db.refresh(target)
+    get_cache().invalidate_prefix("policies:")
     get_cache().invalidate_prefix("catalog:")
     get_cache().invalidate_prefix("intake:categories:")
     return target

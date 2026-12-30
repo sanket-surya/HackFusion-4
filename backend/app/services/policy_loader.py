@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,7 @@ def _parse_bool(raw: str) -> bool:
     return str(raw or "").strip().lower() in {"true", "1", "yes"}
 
 
+@lru_cache(maxsize=8)
 def load_policy_bundle_summary(version: str) -> dict[str, Any] | None:
     """Load exact metadata & counts from data/policy_updates/<version> CSVs."""
     ver = version.strip().upper()
@@ -54,36 +56,47 @@ def load_policy_bundle_summary(version: str) -> dict[str, Any] | None:
     }
 
 
+@lru_cache(maxsize=8)
+def _load_local_rules_index(version: str) -> dict[tuple[str, str], dict[str, Any]]:
+    """Build cached (CATEGORY_ID, taluka_lower) -> rule dict once per policy version."""
+    ver = version.strip().upper()
+    rules_path = POLICY_UPDATES_DIR / ver / "local_rules.csv"
+    if not rules_path.is_file():
+        return {}
+    index: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in _read_csv(rules_path):
+        cid = row.get("category_id", "").upper()
+        tal_raw = row.get("taluka", "")
+        if not cid or not tal_raw:
+            continue
+        try:
+            sla_days = int(row.get("sla_days", "0"))
+        except ValueError:
+            sla_days = 0
+        index[(cid, tal_raw.lower())] = {
+            "version": ver,
+            "category_id": cid,
+            "taluka": tal_raw,
+            "department_id": row.get("department_id", ""),
+            "sla_days": sla_days,
+            "require_review": _parse_bool(row.get("require_review", "False")),
+        }
+    return index
+
+
 def lookup_local_rule(
     version: str,
     *,
     category_id: str | None,
     taluka: str | None,
 ) -> dict[str, Any] | None:
-    """Find exact (category_id, taluka) override in policy_updates/<ver>/local_rules.csv."""
+    """O(1) lookup for (category_id, taluka) override in policy_updates/<ver>/local_rules.csv."""
     if not category_id or not taluka:
         return None
-    ver = version.strip().upper()
-    rules_path = POLICY_UPDATES_DIR / ver / "local_rules.csv"
-    if not rules_path.is_file():
-        return None
-    cid = category_id.strip().upper()
-    tal = taluka.strip().lower()
-    for row in _read_csv(rules_path):
-        if row.get("category_id", "").upper() == cid and row.get("taluka", "").lower() == tal:
-            try:
-                sla_days = int(row.get("sla_days", "0"))
-            except ValueError:
-                sla_days = 0
-            return {
-                "version": ver,
-                "category_id": cid,
-                "taluka": row.get("taluka", taluka),
-                "department_id": row.get("department_id", ""),
-                "sla_days": sla_days,
-                "require_review": _parse_bool(row.get("require_review", "False")),
-            }
-    return None
+    rule = _load_local_rules_index(version.strip().upper()).get(
+        (category_id.strip().upper(), taluka.strip().lower())
+    )
+    return dict(rule) if rule is not None else None
 
 
 def validate_category_master_csv(
