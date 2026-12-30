@@ -398,10 +398,11 @@ def list_historical_grievances(
     q: str | None = Query(default=None, description="Keyword search across complaint/locality"),
     category_id: str | None = Query(default=None),
     taluka: str | None = Query(default=None),
-    limit: int = Query(default=25, ge=1, le=200),
+    limit: int = Query(default=25, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
 ) -> list[HistoricalGrievanceOut]:
-    """Search synthetic historical cases (sensitive text masked for public safety)."""
+    """Search all synthetic historical cases (sensitive text masked for public safety)."""
     stmt = select(GrievanceHistory)
     if category_id:
         stmt = stmt.where(GrievanceHistory.category_id == category_id)
@@ -415,7 +416,7 @@ def list_historical_grievances(
             | GrievanceHistory.broad_location_taluka.ilike(pattern)
             | GrievanceHistory.subcategory.ilike(pattern)
         )
-    stmt = stmt.order_by(GrievanceHistory.submission_date.desc()).limit(limit)
+    stmt = stmt.order_by(GrievanceHistory.submission_date.desc()).offset(offset).limit(limit)
     rows = db.scalars(stmt).all()
     result: list[HistoricalGrievanceOut] = []
     for row in rows:
