@@ -110,6 +110,18 @@ def create_app() -> FastAPI:
     if assets_dir.is_dir():
         app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="frontend-assets")
 
+    @app.get("/favicon.svg", include_in_schema=False)
+    @app.get("/favicon.ico", include_in_schema=False)
+    def serve_favicon() -> HTMLResponse:
+        fav_file = dist_dir / "favicon.svg"
+        if not fav_file.is_file():
+            raise HTTPException(status_code=404, detail="Favicon not built.")
+        return HTMLResponse(
+            content=fav_file.read_text(encoding="utf-8"),
+            media_type="image/svg+xml",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
     @app.get("/sw.js", include_in_schema=False)
     def serve_service_worker() -> HTMLResponse:
         sw_file = dist_dir / "sw.js"
