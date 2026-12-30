@@ -15,7 +15,7 @@ import { useStore } from './store'
 import { useAuth } from './auth'
 import { AreaMap } from './Illustrations'
 import {
-  aiApi, authApi, catalogApi, emailNotifApi, grievancesApi, opsApi, reviewApi, workOrdersApi,
+  aiApi, authApi, catalogApi, emailNotifApi, extensionsApi, grievancesApi, opsApi, reviewApi, workOrdersApi,
 } from './services/api'
 
 const baseGroups = [
@@ -546,6 +546,9 @@ export function Dependencies() {
   const [depts, setDepts] = useState([])
   const [addDept, setAddDept] = useState('')
   const [reason, setReason] = useState('')
+  const [dag, setDag] = useState(null)
+  const [newTask, setNewTask] = useState({ title: '', department_id: '' })
+  const [newEdge, setNewEdge] = useState({ task_id: '', depends_on_task_id: '' })
 
   useEffect(() => {
     Promise.all([
@@ -565,11 +568,49 @@ export function Dependencies() {
     Promise.all([
       grievancesApi.listAssignments(gid).catch(() => []),
       workOrdersApi.list({ grievance_id: gid }).catch(() => []),
-    ]).then(([a, w]) => {
+      extensionsApi.getTasks(gid).catch(() => null),
+    ]).then(([a, w, d]) => {
       setAssignments(a)
       setWorkOrders(w)
+      setDag(d)
     })
   }, [])
+
+  async function handleCreateTask(e) {
+    e.preventDefault()
+    if (!selectedId || !newTask.title.trim() || !newTask.department_id) return
+    try {
+      await extensionsApi.createTask(selectedId, newTask)
+      setNewTask({ title: '', department_id: '' })
+      setNotice('DAG task created.')
+      loadCase(selectedId)
+    } catch (err) {
+      setNotice(err?.detail || 'Failed to create task.')
+    }
+  }
+
+  async function handleAddEdge(e) {
+    e.preventDefault()
+    if (!selectedId || !newEdge.task_id || !newEdge.depends_on_task_id) return
+    try {
+      await extensionsApi.addDependency(selectedId, newEdge)
+      setNewEdge({ task_id: '', depends_on_task_id: '' })
+      setNotice('Dependency added.')
+      loadCase(selectedId)
+    } catch (err) {
+      setNotice(err?.detail || 'Cycle or invalid dependency rejected.')
+    }
+  }
+
+  async function handleCompleteTask(tid) {
+    try {
+      const updated = await extensionsApi.completeTask(tid, 'Completed in Officer Portal')
+      setDag(updated)
+      setNotice('Task marked completed.')
+    } catch (err) {
+      setNotice(err?.detail || 'Task blocked by upstream dependencies.')
+    }
+  }
 
   useEffect(() => { loadCase(selectedId) }, [selectedId, loadCase])
 
@@ -624,6 +665,67 @@ export function Dependencies() {
             <Button type="submit"><Plus size={16} />{t('save')}</Button>
           </form>
         )}
+        {tab === 'security' && (secEvents.length ? secEvents.map(se => (
+          <div className="detail-line" key={se.id}>
+            <span><strong>{se.event_type}</strong> · {se.action_taken} · {se.summary}</span>
+            <Badge value={se.severity} />
+          </div>
+        )) : <Empty />)}
+      </section>
+
+      <section className="panel stack">
+        <h2>Task DAG &amp; Loop Detection {dag ? `(${dag.progress_pct}% complete)` : ''}</h2>
+        {dag?.handoff_loop?.loop_detected && (
+          <div className="warning"><AlertTriangle size={18} /><span>Repeated department hand-off loop detected: {dag.handoff_loop.sequence.join(' → ')}</span></div>
+        )}
+        {dag?.tasks?.length ? dag.tasks.map(tk => (
+          <div className="detail-line" key={tk.task_id}>
+            <span><strong>{tk.title}</strong> ({tk.department_id}) · {tk.task_id}{tk.depends_on?.length ? ` · waits on ${tk.depends_on.join(', ')}` : ''}</span>
+            <div className="button-row">
+              <Badge value={tk.status} />
+              {(role === 'officer' || role === 'admin') && tk.status !== 'COMPLETED' && (
+                <Button variant="secondary" disabled={tk.status === 'BLOCKED'} onClick={() => handleCompleteTask(tk.task_id)}>{t('markComplete')}</Button>
+              )}
+            </div>
+          </div>
+        )) : <Empty />}
+        {(role === 'officer' || role === 'admin') && selectedId && (
+          <>
+            <form className="toolbar" onSubmit={handleCreateTask}>
+              <Field label="New task title"><input required value={newTask.title} onChange={e => setNewTask(s => ({ ...s, title: e.target.value }))} placeholder="Inspect valve" /></Field>
+              <Field label={t('department')}>
+                <select required value={newTask.department_id} onChange={e => setNewTask(s => ({ ...s, department_id: e.target.value }))}>
+                  <option value="">{t('select')}</option>
+                  {depts.map(d => <option key={d.department_id} value={d.department_id}>{d.department_id}</option>)}
+                </select>
+              </Field>
+              <Button type="submit"><Plus size={16} />Add task</Button>
+            </form>
+            {dag?.tasks?.length >= 2 && (
+              <form className="toolbar" onSubmit={handleAddEdge}>
+                <Field label="Task">
+                  <select required value={newEdge.task_id} onChange={e => setNewEdge(s => ({ ...s, task_id: e.target.value }))}>
+                    <option value="">{t('select')}</option>
+                    {dag.tasks.map(tk => <option key={tk.task_id} value={tk.task_id}>{tk.task_id} · {tk.title}</option>)}
+                  </select>
+                </Field>
+                <Field label="Depends on">
+                  <select required value={newEdge.depends_on_task_id} onChange={e => setNewEdge(s => ({ ...s, depends_on_task_id: e.target.value }))}>
+                    <option value="">{t('select')}</option>
+                    {dag.tasks.map(tk => <option key={tk.task_id} value={tk.task_id}>{tk.task_id} · {tk.title}</option>)}
+                  </select>
+                </Field>
+                <Button type="submit" variant="secondary">Link dependency</Button>
+              </form>
+            )}
+          </>
+        )}
+        {tab === 'security' && (secEvents.length ? secEvents.map(se => (
+          <div className="detail-line" key={se.id}>
+            <span><strong>{se.event_type}</strong> · {se.action_taken} · {se.summary}</span>
+            <Badge value={se.severity} />
+          </div>
+        )) : <Empty />)}
       </section>
 
       <section className="panel stack">
@@ -649,6 +751,7 @@ export function Evidence() {
   const [files, setFiles] = useState([])
   const [urls, setUrls] = useState({})
   const [uploading, setUploading] = useState(false)
+  const [verifications, setVerifications] = useState([])
 
   useEffect(() => {
     grievancesApi.list({ limit: 100 })
@@ -661,8 +764,12 @@ export function Evidence() {
 
   const loadFiles = useCallback(async (gid) => {
     if (!gid) return
-    const list = await grievancesApi.listAttachments(gid).catch(() => [])
+    const [list, vers] = await Promise.all([
+      grievancesApi.listAttachments(gid).catch(() => []),
+      extensionsApi.listVerifications(gid).catch(() => []),
+    ])
     setFiles(list)
+    setVerifications(vers)
     const created = {}
     for (const f of list) {
       if (!f.redacted_for_viewer && f.mime_type?.startsWith('image/')) {
@@ -723,6 +830,23 @@ export function Evidence() {
         <Field label={t('uploadAfterEvidence')}>
           <input type="file" accept="image/*,.pdf" disabled={uploading} onChange={uploadAfter} />
         </Field>
+        <div className="button-row">
+          <Button variant="secondary" disabled={!selectedId || !files.length} onClick={async () => {
+            try {
+              const v = await extensionsApi.verifyEvidence(selectedId)
+              setNotice(`Verification verdict: ${v.verdict}`)
+              loadFiles(selectedId)
+            } catch (err) {
+              setNotice(err?.detail || 'Verification failed.')
+            }
+          }}>Run anti-spoofing check</Button>
+        </div>
+        {verifications.length > 0 && verifications.map(v => (
+          <div className="detail-line" key={v.id}>
+            <span><strong>{v.id}</strong> · flags: {v.flags?.join(', ') || 'none'}{v.gps_distance_km != null ? ` · GPS ${v.gps_distance_km} km` : ''}</span>
+            <Badge value={v.verdict} />
+          </div>
+        ))}
       </section>
     </>
   )
@@ -746,7 +870,7 @@ export function Escalations() {
     e.preventDefault()
     if (!selected || !note.trim()) return
     try {
-      await reviewApi.act(selected.id, { action: 'ESCALATE', decision_summary: note.trim() })
+      await extensionsApi.escalate(selected.grievance_id, { reason: note.trim() })
       setNotice(t('escalatedEvent'))
       setSelected(null)
       setNote('')
@@ -800,11 +924,13 @@ export function Hotspots() {
   const { t } = useTranslation()
   const [hotspots, setHotspots] = useState([])
   const [incidents, setIncidents] = useState([])
+  const [recurring, setRecurring] = useState(null)
   const [area, setArea] = useState(0)
 
   useEffect(() => {
     opsApi.hotspots(20).then(setHotspots).catch(() => {})
     opsApi.incidents().then(setIncidents).catch(() => {})
+    extensionsApi.recurringAnalytics().then(setRecurring).catch(() => {})
   }, [])
 
   const topFour = hotspots.slice(0, 4)
@@ -836,6 +962,33 @@ export function Hotspots() {
           )) : <Empty />}
         </section>
       </div>
+      {recurring && (
+        <section className="panel stack" style={{ marginTop: 16 }}>
+          <h2>Recurring Root-Cause Analytics ({recurring.total_analyzed_public_records} public records · {recurring.duplicate_link_count} duplicate links)</h2>
+          <div className="two-col">
+            <div className="stack-sm">
+              <h3>By department</h3>
+              {recurring.by_department?.slice(0, 6).map(d => (
+                <div className="detail-line" key={d.department_id}><span>{d.department_id}</span><strong>{d.count}</strong></div>
+              ))}
+            </div>
+            <div className="stack-sm">
+              <h3>By category</h3>
+              {recurring.by_category?.slice(0, 6).map(c => (
+                <div className="detail-line" key={c.category_id}><span>{c.category_id}</span><strong>{c.count}</strong></div>
+              ))}
+            </div>
+          </div>
+          {recurring.recurring_infrastructure_issues?.length > 0 && (
+            <div className="stack-sm">
+              <h3>Recurring infrastructure issues</h3>
+              {recurring.recurring_infrastructure_issues.slice(0, 6).map((iss, idx) => (
+                <div className="detail-line" key={idx}><span>{iss.taluka} · {iss.category_id}</span><strong>{iss.count}</strong></div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
     </>
   )
 }
@@ -848,6 +1001,7 @@ export function Policy() {
   const [depts, setDepts] = useState([])
   const [cats, setCats] = useState([])
   const [caps, setCaps] = useState([])
+  const [snapshots, setSnapshots] = useState([])
   const [newDept, setNewDept] = useState({ department_id: '', department_name: '', service_scope: '' })
   const [newCat, setNewCat] = useState({ category_id: '', category: '', subcategory: '', responsible_department_id: '', sla_days: 5, sensitive: false })
   const [newCap, setNewCap] = useState({ department_id: '', category_id: '', role_type: 'SUPPORTING' })
@@ -857,10 +1011,12 @@ export function Policy() {
       catalogApi.listDepartments(true).catch(() => []),
       catalogApi.listCategories(true).catch(() => []),
       catalogApi.listCapabilities().catch(() => []),
-    ]).then(([d, c, cap]) => {
+      extensionsApi.listPolicies().catch(() => []),
+    ]).then(([d, c, cap, snaps]) => {
       setDepts(d)
       setCats(c)
       setCaps(cap)
+      setSnapshots(snaps)
     })
   }, [])
 
@@ -906,7 +1062,7 @@ export function Policy() {
     <>
       <PageTitle eyebrow={t('administration')} title={t('policy')} />
       <div className="tabs" style={{ marginBottom: 16 }}>
-        {[['departments', t('departmentsAdmin')], ['categories', t('categoriesAdmin')], ['capabilities', t('departmentCapabilities')]].map(([k, label]) => (
+        {[['departments', t('departmentsAdmin')], ['categories', t('categoriesAdmin')], ['capabilities', t('departmentCapabilities')], ['snapshots', 'Policy snapshots (V1–V4)']].map(([k, label]) => (
           <button key={k} className={tab === k ? 'selected' : ''} onClick={() => setTab(k)}>{label}</button>
         ))}
       </div>
@@ -1004,6 +1160,30 @@ export function Policy() {
           ) : <Empty />}
         </section>
       )}
+
+      {tab === 'snapshots' && (
+        <section className="panel stack">
+          {snapshots.length ? snapshots.map(sn => (
+            <div className="detail-line" key={sn.version}>
+              <span><strong>{sn.version} · {sn.label}</strong><small>{sn.description} · SLA ×{sn.rules_json?.sla_multiplier ?? 1} · min conf {sn.rules_json?.auto_route_confidence_min ?? 0.85}</small></span>
+              <div className="button-row">
+                <Badge value={sn.is_active ? 'active' : 'inactive'} />
+                {isAdmin && !sn.is_active && (
+                  <Button variant="secondary" onClick={async () => {
+                    try {
+                      await extensionsApi.activatePolicy(sn.version)
+                      setNotice(`Policy ${sn.version} activated live.`)
+                      load()
+                    } catch (err) {
+                      setNotice(err?.detail || 'Activation failed.')
+                    }
+                  }}>Activate</Button>
+                )}
+              </div>
+            </div>
+          )) : <Empty />}
+        </section>
+      )}
     </>
   )
 }
@@ -1096,6 +1276,7 @@ export function Audit() {
   const [notifs, setNotifs] = useState([])
   const [emails, setEmails] = useState([])
   const [emailStatus, setEmailStatus] = useState(null)
+  const [secEvents, setSecEvents] = useState([])
 
   const loadEmails = useCallback(() => {
     emailNotifApi.list({ limit: 50 }).then(setEmails).catch(() => {})
@@ -1106,6 +1287,7 @@ export function Audit() {
     opsApi.auditLogs({ limit: 100 }).then(setLogs).catch(() => {})
     opsApi.traces(25).then(setTraces).catch(() => {})
     opsApi.notifications({ limit: 50 }).then(setNotifs).catch(() => {})
+    extensionsApi.listSecurityEvents(50).then(setSecEvents).catch(() => {})
     loadEmails()
   }, [loadEmails])
 
@@ -1127,6 +1309,7 @@ export function Audit() {
         <button className={tab === 'traces' ? 'selected' : ''} onClick={() => setTab('traces')}>Traces</button>
         <button className={tab === 'notifs' ? 'selected' : ''} onClick={() => setTab('notifs')}>Notifications</button>
         <button className={tab === 'emails' ? 'selected' : ''} onClick={() => setTab('emails')}>{t('emailNotifications')}</button>
+        <button className={tab === 'security' ? 'selected' : ''} onClick={() => setTab('security')}>Security events</button>
       </div>
       <section className="panel stack">
         {tab === 'audit' && (logs.length ? logs.map(a => (
@@ -1180,6 +1363,12 @@ export function Audit() {
             ) : <Empty text={t('noEmailRecords')} />}
           </>
         )}
+        {tab === 'security' && (secEvents.length ? secEvents.map(se => (
+          <div className="detail-line" key={se.id}>
+            <span><strong>{se.event_type}</strong> · {se.action_taken} · {se.summary}</span>
+            <Badge value={se.severity} />
+          </div>
+        )) : <Empty />)}
       </section>
     </>
   )

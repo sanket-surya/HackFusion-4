@@ -579,3 +579,166 @@ class NotificationPreference(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
     )
+
+
+class PolicySnapshot(Base):
+    """Ext 01: Versioned live policy snapshots (V1-V4) supporting zero-restart rollback."""
+
+    __tablename__ = "policy_snapshots"
+
+    version: Mapped[str] = mapped_column(String(16), primary_key=True)
+    label: Mapped[str] = mapped_column(String(120), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    rules_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, index=True)
+    activated_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    activated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+
+
+class SecurityEvent(Base):
+    """Ext 02: Persistent audit of prompt-injection and unauthorized tool attempts."""
+
+    __tablename__ = "security_events"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    severity: Mapped[str] = mapped_column(String(16), nullable=False, default="HIGH")
+    actor_user_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    actor_role: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    grievance_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    triggers_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    action_taken: Mapped[str] = mapped_column(String(64), nullable=False, default="BLOCKED")
+    summary: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now, index=True
+    )
+
+
+class GrievanceTask(Base):
+    """Ext 03: Multi-department workflow task node inside a grievance DAG."""
+
+    __tablename__ = "grievance_tasks"
+
+    task_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    grievance_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("grievances.grievance_id"), nullable=False, index=True
+    )
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    department_id: Mapped[str] = mapped_column(
+        String(16), ForeignKey("department_directory.department_id"), nullable=False
+    )
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="READY")
+    assigned_to: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+
+
+class TaskDependency(Base):
+    """Ext 03: Directed edge (task_id depends on depends_on_task_id) checked for cycles."""
+
+    __tablename__ = "task_dependencies"
+    __table_args__ = (
+        UniqueConstraint("task_id", "depends_on_task_id", name="uq_task_dependency_edge"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    grievance_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("grievances.grievance_id"), nullable=False, index=True
+    )
+    task_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("grievance_tasks.task_id"), nullable=False
+    )
+    depends_on_task_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("grievance_tasks.task_id"), nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+
+
+class EvidenceVerification(Base):
+    """Ext 04: Before/after repair photo anti-spoofing verification record."""
+
+    __tablename__ = "evidence_verifications"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    grievance_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("grievances.grievance_id"), nullable=False, index=True
+    )
+    before_attachment_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    after_attachment_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    sha256_duplicate: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    perceptual_duplicate: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    gps_distance_km: Mapped[float | None] = mapped_column(Float, nullable=True)
+    exif_warning: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    flags_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    verdict: Mapped[str] = mapped_column(String(32), nullable=False, default="NEEDS_HUMAN_REVIEW")
+    reviewed_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    review_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+
+
+class OfflineSyncReceipt(Base):
+    """Ext 05: Idempotency receipts preventing duplicate offline-synced grievances."""
+
+    __tablename__ = "offline_sync_receipts"
+
+    client_request_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    grievance_id: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    citizen_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    synced_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+
+
+class CitizenFollowup(Base):
+    """Ext 05: Silent-citizen clarification tracking, reminders, and safe escalation."""
+
+    __tablename__ = "citizen_followups"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    grievance_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("grievances.grievance_id"), nullable=False, index=True
+    )
+    citizen_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="AWAITING_RESPONSE")
+    reminder_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_reminded_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    timeout_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    response_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    responded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+
+
+class EscalationTier(Base):
+    """Ext 07: Multi-tier dispute reopening and escalation audit history."""
+
+    __tablename__ = "escalation_tiers"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    grievance_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("grievances.grievance_id"), nullable=False, index=True
+    )
+    tier_level: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    tier_label: Mapped[str] = mapped_column(String(64), nullable=False)
+    escalated_from_role: Mapped[str] = mapped_column(String(32), nullable=False)
+    escalated_to_role: Mapped[str] = mapped_column(String(32), nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    previous_status: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    deadline_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    triggered_by: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )

@@ -236,3 +236,55 @@ export const emailNotifApi = {
   retry: id =>
     apiFetch(`/api/email-notifications/${encodeURIComponent(id)}/retry`, { method: 'POST' }),
 }
+
+export const extensionsApi = {
+  // Ext 01: Policy Snapshots
+  listPolicies: () => apiFetch('/api/extensions/policies'),
+  activatePolicy: version =>
+    apiFetch(`/api/extensions/policies/${encodeURIComponent(version)}/activate`, { method: 'POST' }),
+  rollbackPolicy: version =>
+    apiFetch(`/api/extensions/policies/${encodeURIComponent(version)}/rollback`, { method: 'POST' }),
+  // Ext 02: Security Events
+  listSecurityEvents: (limit = 50) =>
+    apiFetch(`/api/extensions/security-events${buildQuery({ limit })}`),
+  // Ext 03: Task DAG
+  getTasks: grievanceId =>
+    apiFetch(`/api/extensions/grievances/${encodeURIComponent(grievanceId)}/tasks`),
+  createTask: (grievanceId, payload) =>
+    apiFetch(`/api/extensions/grievances/${encodeURIComponent(grievanceId)}/tasks`, { method: 'POST', body: payload }),
+  addDependency: (grievanceId, payload) =>
+    apiFetch(`/api/extensions/grievances/${encodeURIComponent(grievanceId)}/task-dependencies`, { method: 'POST', body: payload }),
+  completeTask: (taskId, notes = '') =>
+    apiFetch(`/api/extensions/tasks/${encodeURIComponent(taskId)}/complete`, { method: 'POST', body: { notes } }),
+  // Ext 04: Evidence Verification
+  verifyEvidence: grievanceId =>
+    apiFetch(`/api/extensions/grievances/${encodeURIComponent(grievanceId)}/verify-evidence`, { method: 'POST' }),
+  listVerifications: grievanceId =>
+    apiFetch(`/api/extensions/grievances/${encodeURIComponent(grievanceId)}/evidence-verifications`),
+  // Ext 05: Offline Sync & Silent Citizen
+  offlineSync: (clientRequestId, grievance) =>
+    apiFetch('/api/extensions/offline-sync', {
+      method: 'POST',
+      body: { client_request_id: clientRequestId, grievance },
+    }),
+  listFollowups: () => apiFetch('/api/extensions/followups'),
+  respondFollowup: (grievanceId, responseText) =>
+    apiFetch(`/api/extensions/grievances/${encodeURIComponent(grievanceId)}/citizen-response`, {
+      method: 'POST',
+      body: { response_text: responseText },
+    }),
+  sweepSilentCitizens: () =>
+    apiFetch('/api/extensions/silent-citizens/sweep', { method: 'POST' }),
+  // Ext 06: Recurring Analytics
+  recurringAnalytics: () => apiFetch('/api/extensions/analytics/recurring'),
+  // Ext 07: Multi-Tier Escalation & Reopening
+  listEscalations: grievanceId =>
+    apiFetch(`/api/extensions/grievances/${encodeURIComponent(grievanceId)}/escalations`),
+  escalate: (grievanceId, payload) =>
+    apiFetch(`/api/extensions/grievances/${encodeURIComponent(grievanceId)}/escalate`, { method: 'POST', body: payload }),
+  reopen: (grievanceId, reason) =>
+    apiFetch(`/api/extensions/grievances/${encodeURIComponent(grievanceId)}/reopen`, {
+      method: 'POST',
+      body: { reason },
+    }),
+}

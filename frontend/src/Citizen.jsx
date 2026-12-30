@@ -14,7 +14,7 @@ import { CityIllustration } from './Illustrations'
 import { ChatWidget } from './ChatWidget'
 import { useStore } from './store'
 import { useAuth } from './auth'
-import { aiApi, catalogApi, emailNotifApi, grievancesApi, intakeApi } from './services/api'
+import { aiApi, catalogApi, emailNotifApi, extensionsApi, grievancesApi, intakeApi } from './services/api'
 
 export function CitizenLayout({ children }) {
   const { t } = useTranslation()
@@ -694,7 +694,8 @@ export function Drafts() {
     let lastCreated = null
     for (const item of queue) {
       try {
-        lastCreated = await intakeApi.submit(item.payload)
+        const res = await extensionsApi.offlineSync(item.id, item.payload)
+        lastCreated = { grievance_id: res.grievance_id }
       } catch (err) {
         remaining.push(item)
         setSyncError(err?.detail || err?.message || t('submitFailed'))
@@ -784,19 +785,23 @@ export function ComplaintDetail() {
   const [reason, setReason] = useState('')
   const [disputeErr, setDisputeErr] = useState('')
   const [uploading, setUploading] = useState(false)
+  const [escalations, setEscalations] = useState([])
+  const [followupText, setFollowupText] = useState('')
 
   const load = useCallback(async () => {
     setLoading(true)
     setError('')
     try {
-      const [detail, logs, files] = await Promise.all([
+      const [detail, logs, files, esc] = await Promise.all([
         grievancesApi.get(id),
         grievancesApi.audit(id).catch(() => []),
         grievancesApi.listAttachments(id).catch(() => []),
+        extensionsApi.listEscalations(id).catch(() => []),
       ])
       setG(detail)
       setAudit(logs)
       setAttachments(files)
+      setEscalations(esc)
     } catch (err) {
       setError(err?.detail || err?.message || t('noMatch'))
     } finally {
@@ -828,11 +833,7 @@ export function ComplaintDetail() {
     e.preventDefault()
     if (!reason.trim()) { setDisputeErr(t('enterReason')); return }
     try {
-      await grievancesApi.updateStatus(id, {
-        status: 'HUMAN_REVIEW_REQUIRED',
-        disputed: true,
-        note: reason.trim(),
-      })
+      await extensionsApi.reopen(id, reason.trim())
       setDialog(false)
       setReason('')
       setDisputeErr('')
@@ -840,6 +841,19 @@ export function ComplaintDetail() {
       load()
     } catch (err) {
       setDisputeErr(err?.detail || err?.message || 'Dispute failed.')
+    }
+  }
+
+  async function submitFollowup(e) {
+    e.preventDefault()
+    if (!followupText.trim()) return
+    try {
+      await extensionsApi.respondFollowup(id, followupText.trim())
+      setFollowupText('')
+      setNotice('Follow-up response submitted.')
+      load()
+    } catch (err) {
+      setNotice(err?.detail || 'Could not submit response.')
     }
   }
 
@@ -935,6 +949,18 @@ export function ComplaintDetail() {
       <div className="panel stack">
         <h2>{t('resolution')}</h2>
         <p>{g.disputed ? t('disputeEscalatedNote') : t('disputeHelp')}</p>
+        {escalations.length > 0 && escalations.map(esc => (
+          <div className="detail-line" key={esc.id}>
+            <span><strong>{esc.tier_label}</strong> · {esc.reason}</span>
+            <small>{formatDate(esc.created_at, i18n.language)}</small>
+          </div>
+        ))}
+        <form className="toolbar" onSubmit={submitFollowup}>
+          <Field label="Additional citizen information">
+            <input value={followupText} onChange={e => setFollowupText(e.target.value)} placeholder="Add details requested by officer…" />
+          </Field>
+          <Button type="submit" variant="secondary" disabled={!followupText.trim()}>Submit response</Button>
+        </form>
         <div className="button-row">
           <Button variant="secondary" onClick={() => setDialog(true)}>
             {t(g.disputed ? 'reopen' : 'dispute')}

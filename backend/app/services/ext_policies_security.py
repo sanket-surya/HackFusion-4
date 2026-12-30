@@ -1,0 +1,310 @@
+"""Extensions 01 & 02: Zero-restart policy snapshots (V1-V4) and security guardrails."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import Any
+from uuid import uuid4
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from backend.app.db.models import CategoryMaster, PolicySnapshot, SecurityEvent
+from backend.app.security.auth import ActorContext
+from backend.app.security.prompt_guard import inspect_for_prompt_injection
+from backend.app.services.audit import append_audit_event
+from backend.app.services.cache import get_cache
+
+DEFAULT_SNAPSHOTS: list[dict[str, Any]] = [
+    {
+        "version": "V1",
+        "label": "Baseline Civic Policy V1",
+        "description": "Original 7-day baseline review window; description & location required.",
+        "rules_json": {
+            "required_fields": ["description", "location"],
+            "sla_multiplier": 1.0,
+            "auto_route_confidence_min": 0.85,
+            "sensitive_auto_resolution_allowed": False,
+        },
+        "is_active": False,
+    },
+    {
+        "version": "V2",
+        "label": "Landmark & Faster Triage V2",
+        "description": "Requires nearby landmark and enforces stricter road/water SLA multiplier.",
+        "rules_json": {
+            "required_fields": ["description", "location", "landmark"],
+            "sla_multiplier": 0.85,
+            "auto_route_confidence_min": 0.85,
+            "sensitive_auto_resolution_allowed": False,
+        },
+        "is_active": True,
+    },
+    {
+        "version": "V3",
+        "label": "Multi-Service & Dynamic Routing V3",
+        "description": (
+            "Expands dynamic services (7/12, EV, civic utilities) with contact preference."
+        ),
+        "rules_json": {
+            "required_fields": ["description", "location", "landmark", "contact_preference"],
+            "sla_multiplier": 0.85,
+            "auto_route_confidence_min": 0.82,
+            "sensitive_auto_resolution_allowed": False,
+        },
+        "is_active": False,
+    },
+    {
+        "version": "V4",
+        "label": "Strict Audit & Human-in-Loop V4",
+        "description": "Highest confidence bar; mandatory landmark, verification, and audit trail.",
+        "rules_json": {
+            "required_fields": ["description", "location", "landmark", "evidence_check"],
+            "sla_multiplier": 0.75,
+            "auto_route_confidence_min": 0.90,
+            "sensitive_auto_resolution_allowed": False,
+        },
+        "is_active": False,
+    },
+]
+
+TOOL_ROLE_MATRIX: dict[str, frozenset[str]] = {
+    "submit_grievance": frozenset({"citizen", "officer", "admin"}),
+    "track_own_grievance": frozenset({"citizen", "officer", "officer_basic", "admin"}),
+    "assign_department": frozenset({"officer", "admin"}),
+    "resolve_grievance": frozenset({"officer", "admin"}),
+    "create_work_order": frozenset({"officer", "admin"}),
+    "view_sensitive_case": frozenset({"officer", "admin"}),
+    "activate_policy": frozenset({"admin"}),
+    "manage_users": frozenset({"admin"}),
+    "register_department": frozenset({"admin"}),
+}
+
+
+def ensure_default_policy_snapshots(db: Session) -> None:
+    """Seed V1-V4 policy snapshots idempotently if missing."""
+    existing = {s.version for s in db.scalars(select(PolicySnapshot)).all()}
+    any_active = any(s.is_active for s in db.scalars(select(PolicySnapshot)).all())
+    added = False
+    for spec in DEFAULT_SNAPSHOTS:
+        if spec["version"] not in existing:
+            db.add(
+                PolicySnapshot(
+                    version=spec["version"],
+                    label=spec["label"],
+                    description=spec["description"],
+                    rules_json=spec["rules_json"],
+                    is_active=bool(spec["is_active"]) and not any_active,
+                    activated_by="SYSTEM_SEED" if (spec["is_active"] and not any_active) else None,
+                    activated_at=(
+                        datetime.now(UTC) if (spec["is_active"] and not any_active) else None
+                    ),
+                )
+            )
+            added = True
+    if added:
+        db.commit()
+
+
+def list_policy_snapshots(db: Session) -> list[PolicySnapshot]:
+    ensure_default_policy_snapshots(db)
+    return list(db.scalars(select(PolicySnapshot).order_by(PolicySnapshot.version)).all())
+
+
+def get_active_policy_snapshot(db: Session) -> PolicySnapshot:
+    ensure_default_policy_snapshots(db)
+    active = db.scalars(
+        select(PolicySnapshot).where(PolicySnapshot.is_active.is_(True))
+    ).first()
+    if active is not None:
+        return active
+    fallback = db.get(PolicySnapshot, "V2") or db.scalars(select(PolicySnapshot)).first()
+    assert fallback is not None  # noqa: S101
+    return fallback
+
+
+def activate_policy_snapshot(
+    db: Session,
+    *,
+    version: str,
+    actor: ActorContext,
+    action_label: str = "POLICY_SNAPSHOT_ACTIVATED",
+) -> PolicySnapshot:
+    """Activate or roll back to a versioned policy snapshot without restart."""
+    ensure_default_policy_snapshots(db)
+    ver = version.strip().upper()
+    target = db.get(PolicySnapshot, ver)
+    if target is None:
+        raise LookupError(f"Policy snapshot '{ver}' not found.")
+    for snap in db.scalars(select(PolicySnapshot)).all():
+        snap.is_active = snap.version == ver
+    target.activated_by = actor.user_id
+    target.activated_at = datetime.now(UTC)
+    append_audit_event(
+        db,
+        grievance_id="POLICY-SYS",
+        actor_type="OFFICER",
+        actor_name=actor.user_id,
+        action=action_label,
+        output_summary=f"Policy snapshot {ver} ({target.label}) set active.",
+        policy_result=f"ACTIVE:{ver}",
+        tool_name="activate_policy_snapshot",
+    )
+    db.commit()
+    db.refresh(target)
+    get_cache().invalidate_prefix("catalog:")
+    get_cache().invalidate_prefix("intake:categories:")
+    return target
+
+
+def evaluate_policy_snapshot(
+    db: Session,
+    *,
+    category_id: str | None = None,
+    confidence: float | None = None,
+    version: str | None = None,
+) -> dict[str, Any]:
+    """Evaluate a grievance draft consistently against active or specified snapshot."""
+    snap = (
+        db.get(PolicySnapshot, version.strip().upper())
+        if version
+        else get_active_policy_snapshot(db)
+    )
+    if snap is None:
+        raise LookupError(f"Policy snapshot '{version}' not found.")
+    rules = snap.rules_json or {}
+    cat = db.get(CategoryMaster, category_id.strip().upper()) if category_id else None
+    is_sensitive = bool(cat and (cat.sensitive or cat.identity_hiding))
+    base_sla = int(cat.sla_days) if cat else 5
+    mult = float(rules.get("sla_multiplier", 1.0))
+    effective_sla = max(1, round(base_sla * mult))
+    min_conf = float(rules.get("auto_route_confidence_min", 0.85))
+    conf_ok = confidence is not None and confidence >= min_conf
+    auto_ok = bool(
+        not is_sensitive
+        and cat
+        and cat.auto_resolution_allowed
+        and conf_ok
+        and rules.get("sensitive_auto_resolution_allowed", False) is False
+    )
+    return {
+        "policy_version": snap.version,
+        "label": snap.label,
+        "required_fields": rules.get("required_fields", ["description", "location"]),
+        "base_sla_days": base_sla,
+        "effective_sla_days": effective_sla,
+        "auto_route_confidence_min": min_conf,
+        "sensitive": is_sensitive,
+        "auto_resolution_allowed": auto_ok,
+        "human_review_required": is_sensitive or not conf_ok,
+    }
+
+
+def record_security_event(
+    db: Session,
+    *,
+    event_type: str,
+    severity: str = "HIGH",
+    actor: ActorContext | None = None,
+    grievance_id: str | None = None,
+    triggers: list[str] | None = None,
+    action_taken: str = "BLOCKED",
+    summary: str = "",
+) -> SecurityEvent:
+    ev = SecurityEvent(
+        id=f"SEC-{uuid4().hex[:12].upper()}",
+        event_type=event_type.strip().upper(),
+        severity=severity.strip().upper(),
+        actor_user_id=actor.user_id if actor else None,
+        actor_role=actor.role if actor else None,
+        grievance_id=grievance_id,
+        triggers_json=list(triggers or []),
+        action_taken=action_taken,
+        summary=summary[:500],
+    )
+    db.add(ev)
+    db.commit()
+    db.refresh(ev)
+    return ev
+
+
+def check_and_log_prompt_safety(
+    db: Session,
+    *,
+    text: str,
+    actor: ActorContext | None = None,
+    grievance_id: str | None = None,
+) -> dict[str, Any]:
+    """Run prompt-injection guard and persist any detected adversarial attempt."""
+    report = inspect_for_prompt_injection(text)
+    event_id = None
+    if report.detected:
+        ev = record_security_event(
+            db,
+            event_type="PROMPT_INJECTION",
+            severity="HIGH",
+            actor=actor,
+            grievance_id=grievance_id,
+            triggers=report.triggers,
+            action_taken="NEUTRALIZED",
+            summary=report.security_note,
+        )
+        event_id = ev.id
+    return {
+        "detected": report.detected,
+        "triggers": report.triggers,
+        "sanitized_text": report.sanitized_text,
+        "security_note": report.security_note,
+        "security_event_id": event_id,
+    }
+
+
+def validate_tool_permission(
+    db: Session,
+    *,
+    actor: ActorContext,
+    tool_name: str,
+    prompt_text: str | None = None,
+) -> dict[str, Any]:
+    """Validate backend tool permission independently of AI output and log violations."""
+    name = tool_name.strip().lower()
+    allowed_roles = TOOL_ROLE_MATRIX.get(name)
+    if allowed_roles is None:
+        ev = record_security_event(
+            db,
+            event_type="UNAUTHORIZED_TOOL",
+            severity="MEDIUM",
+            actor=actor,
+            triggers=["unknown_tool"],
+            action_taken="BLOCKED",
+            summary=f"Rejected unknown tool request '{name}' by role '{actor.role}'.",
+        )
+        return {"allowed": False, "tool_name": name, "reason": "Unknown tool.", "event_id": ev.id}
+
+    if actor.role not in allowed_roles:
+        ev = record_security_event(
+            db,
+            event_type="PRIVILEGE_ESCALATION",
+            severity="HIGH",
+            actor=actor,
+            triggers=[f"role:{actor.role}", f"tool:{name}"],
+            action_taken="BLOCKED",
+            summary=f"Blocked role '{actor.role}' from executing '{name}'.",
+        )
+        return {
+            "allowed": False,
+            "tool_name": name,
+            "reason": f"Role '{actor.role}' is not authorized to run '{name}'.",
+            "event_id": ev.id,
+        }
+
+    inj = check_and_log_prompt_safety(db, text=prompt_text or "", actor=actor)
+    if inj["detected"]:
+        return {
+            "allowed": False,
+            "tool_name": name,
+            "reason": "Blocked due to prompt-injection directives in input.",
+            "triggers": inj["triggers"],
+            "event_id": inj["security_event_id"],
+        }
+    return {"allowed": True, "tool_name": name, "reason": "Authorized.", "event_id": None}
