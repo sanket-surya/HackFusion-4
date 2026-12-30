@@ -32,7 +32,7 @@ from backend.app.ml.model_loader import ensure_classifier_ready
 from backend.app.tasks import start_sla_monitor, stop_sla_monitor
 from scripts.seed_datasets import seed_database
 
-_SPA_PREFIXES = ("citizen", "complaints", "track", "drafts", "officer", "login")
+_SPA_PREFIXES = ("citizen", "complaints", "track", "drafts", "officer", "login", "register")
 
 
 @asynccontextmanager
@@ -105,6 +105,28 @@ def create_app() -> FastAPI:
     assets_dir = dist_dir / "assets"
     if assets_dir.is_dir():
         app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="frontend-assets")
+
+    @app.get("/sw.js", include_in_schema=False)
+    def serve_service_worker() -> HTMLResponse:
+        sw_file = dist_dir / "sw.js"
+        if not sw_file.is_file():
+            raise HTTPException(status_code=404, detail="Service worker not built.")
+        return HTMLResponse(
+            content=sw_file.read_text(encoding="utf-8"),
+            media_type="application/javascript",
+            headers={"Cache-Control": "no-cache"},
+        )
+
+    @app.get("/manifest.webmanifest", include_in_schema=False)
+    def serve_manifest() -> HTMLResponse:
+        manifest_file = dist_dir / "manifest.webmanifest"
+        if not manifest_file.is_file():
+            raise HTTPException(status_code=404, detail="Manifest not built.")
+        return HTMLResponse(
+            content=manifest_file.read_text(encoding="utf-8"),
+            media_type="application/manifest+json",
+            headers={"Cache-Control": "no-cache"},
+        )
 
     @app.get("/{spa_path:path}", response_class=HTMLResponse, include_in_schema=False)
     def serve_frontend_spa(spa_path: str, request: Request) -> HTMLResponse:

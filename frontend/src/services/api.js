@@ -1,0 +1,228 @@
+const TOKEN_KEY = 'sutra-access-token'
+const API_BASE = (import.meta.env?.VITE_API_BASE_URL || '').replace(/\/+$/, '')
+
+let unauthorizedHandler = null
+
+export function setUnauthorizedHandler(fn) {
+  unauthorizedHandler = fn
+}
+
+export function getStoredToken() {
+  try {
+    return sessionStorage.getItem(TOKEN_KEY) || ''
+  } catch {
+    return ''
+  }
+}
+
+export function setStoredToken(token) {
+  try {
+    if (token) sessionStorage.setItem(TOKEN_KEY, token)
+    else sessionStorage.removeItem(TOKEN_KEY)
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export class ApiError extends Error {
+  constructor(status, detail, data = null) {
+    super(detail || `Request failed (${status})`)
+    this.name = 'ApiError'
+    this.status = status
+    this.detail = detail || `Request failed (${status})`
+    this.data = data
+  }
+}
+
+function extractDetail(data, fallback) {
+  if (!data) return fallback
+  if (typeof data === 'string') return data
+  if (typeof data.detail === 'string') return data.detail
+  if (Array.isArray(data.detail)) {
+    return data.detail
+      .map(err => (err && typeof err.msg === 'string' ? err.msg : JSON.stringify(err)))
+      .join('; ')
+  }
+  if (typeof data.message === 'string') return data.message
+  return fallback
+}
+
+function buildQuery(params = {}) {
+  const qs = new URLSearchParams()
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== null && v !== '') qs.set(k, String(v))
+  }
+  const str = qs.toString()
+  return str ? `?${str}` : ''
+}
+
+export async function apiFetch(path, options = {}) {
+  const {
+    method = 'GET',
+    body,
+    formData,
+    headers = {},
+    skipAuth = false,
+    signal,
+    rawResponse = false,
+  } = options
+
+  const reqHeaders = { ...headers }
+  if (!skipAuth) {
+    const token = getStoredToken()
+    if (token) reqHeaders.Authorization = `Bearer ${token}`
+  }
+
+  let payload
+  if (formData) {
+    payload = formData
+  } else if (body !== undefined) {
+    reqHeaders['Content-Type'] = reqHeaders['Content-Type'] || 'application/json'
+    payload = typeof body === 'string' ? body : JSON.stringify(body)
+  }
+
+  let res
+  try {
+    res = await fetch(`${API_BASE}${path}`, {
+      method,
+      headers: reqHeaders,
+      body: payload,
+      signal,
+    })
+  } catch (err) {
+    if (err?.name === 'AbortError') throw err
+    throw new ApiError(0, 'Unable to reach the Sutra AI server. Check your connection.')
+  }
+
+  if (rawResponse) {
+    if (!res.ok) {
+      let data = null
+      try { data = await res.json() } catch { /* ignore */ }
+      if (res.status === 401 && !skipAuth && unauthorizedHandler) {
+        unauthorizedHandler()
+      }
+      throw new ApiError(res.status, extractDetail(data, res.statusText), data)
+    }
+    return res
+  }
+
+  let data = null
+  const contentType = (res.headers.get('content-type') || '').toLowerCase()
+  if (res.status !== 204) {
+    try {
+      data = contentType.includes('application/json') ? await res.json() : await res.text()
+    } catch {
+      data = null
+    }
+  }
+
+  if (!res.ok) {
+    if (res.status === 401 && !skipAuth && unauthorizedHandler) {
+      unauthorizedHandler()
+    }
+    throw new ApiError(res.status, extractDetail(data, res.statusText || 'Request failed'), data)
+  }
+  return data
+}
+
+export const authApi = {
+  register: payload => apiFetch('/api/auth/register', { method: 'POST', body: payload, skipAuth: true }),
+  login: payload => apiFetch('/api/auth/login', { method: 'POST', body: payload, skipAuth: true }),
+  logout: () => apiFetch('/api/auth/logout', { method: 'POST' }),
+  me: () => apiFetch('/api/auth/me'),
+  listUsers: () => apiFetch('/api/auth/users'),
+  createOfficer: payload => apiFetch('/api/auth/officers', { method: 'POST', body: payload }),
+  patchUser: (userId, payload) =>
+    apiFetch(`/api/auth/users/${encodeURIComponent(userId)}`, { method: 'PATCH', body: payload }),
+}
+
+export const catalogApi = {
+  listCategories: (includeInactive = false) =>
+    apiFetch(`/api/categories${buildQuery({ include_inactive: includeInactive ? true : undefined })}`),
+  createCategory: payload => apiFetch('/api/categories', { method: 'POST', body: payload }),
+  updateCategory: (id, payload) =>
+    apiFetch(`/api/categories/${encodeURIComponent(id)}`, { method: 'PATCH', body: payload }),
+  listDepartments: (includeInactive = false) =>
+    apiFetch(`/api/departments${buildQuery({ include_inactive: includeInactive ? true : undefined })}`),
+  createDepartment: payload => apiFetch('/api/departments', { method: 'POST', body: payload }),
+  updateDepartment: (id, payload) =>
+    apiFetch(`/api/departments/${encodeURIComponent(id)}`, { method: 'PATCH', body: payload }),
+  listCapabilities: (params = {}) =>
+    apiFetch(`/api/department-capabilities${buildQuery(params)}`),
+  createCapability: payload =>
+    apiFetch('/api/department-capabilities', { method: 'POST', body: payload }),
+  listHistory: (params = {}) =>
+    apiFetch(`/api/grievances/history${buildQuery(params)}`),
+}
+
+export const intakeApi = {
+  draft: payload => apiFetch('/api/intake/draft', { method: 'POST', body: payload }),
+  voice: payload => apiFetch('/api/intake/voice', { method: 'POST', body: payload }),
+  status: grievanceId => apiFetch(`/api/intake/status/${encodeURIComponent(grievanceId)}`),
+  submit: payload => apiFetch('/api/grievances', { method: 'POST', body: payload }),
+}
+
+export const grievancesApi = {
+  list: (params = {}) => apiFetch(`/api/grievances${buildQuery(params)}`),
+  get: id => apiFetch(`/api/grievances/${encodeURIComponent(id)}`),
+  assign: (id, payload) =>
+    apiFetch(`/api/grievances/${encodeURIComponent(id)}/assign`, { method: 'PATCH', body: payload }),
+  listAssignments: id =>
+    apiFetch(`/api/grievances/${encodeURIComponent(id)}/assignments`),
+  addSupportingDept: (id, payload) =>
+    apiFetch(`/api/grievances/${encodeURIComponent(id)}/supporting-departments`, { method: 'POST', body: payload }),
+  updateStatus: (id, payload) =>
+    apiFetch(`/api/grievances/${encodeURIComponent(id)}/status`, { method: 'PATCH', body: payload }),
+  duplicates: id => apiFetch(`/api/grievances/${encodeURIComponent(id)}/duplicates`),
+  sla: id => apiFetch(`/api/grievances/${encodeURIComponent(id)}/sla`),
+  audit: id => apiFetch(`/api/grievances/${encodeURIComponent(id)}/audit`),
+  listAttachments: id => apiFetch(`/api/grievances/${encodeURIComponent(id)}/attachments`),
+  uploadAttachment: (id, file, opts = {}) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    return apiFetch(
+      `/api/grievances/${encodeURIComponent(id)}/attachments${buildQuery({
+        evidence_role: opts.evidence_role || 'citizen',
+        captured_at: opts.captured_at,
+        gps_lat: opts.gps_lat,
+        gps_lon: opts.gps_lon,
+      })}`,
+      { method: 'POST', formData: fd },
+    )
+  },
+  fetchAttachmentBlob: async (grievanceId, attachmentId) => {
+    const res = await apiFetch(
+      `/api/grievances/${encodeURIComponent(grievanceId)}/attachments/${encodeURIComponent(attachmentId)}`,
+      { rawResponse: true },
+    )
+    return res.blob()
+  },
+}
+
+export const reviewApi = {
+  list: (status = 'PENDING') => apiFetch(`/api/review-queue${buildQuery({ status })}`),
+  get: itemId => apiFetch(`/api/review-queue/${encodeURIComponent(itemId)}`),
+  act: (itemId, payload) =>
+    apiFetch(`/api/review-queue/${encodeURIComponent(itemId)}/action`, { method: 'POST', body: payload }),
+}
+
+export const workOrdersApi = {
+  list: (params = {}) => apiFetch(`/api/work-orders${buildQuery(params)}`),
+  create: payload => apiFetch('/api/work-orders', { method: 'POST', body: payload }),
+}
+
+export const opsApi = {
+  health: () => apiFetch('/api/health', { skipAuth: true }),
+  incidents: () => apiFetch('/api/incidents'),
+  notifications: (params = {}) => apiFetch(`/api/notifications${buildQuery(params)}`),
+  hotspots: (limit = 25) => apiFetch(`/api/analytics/hotspots${buildQuery({ limit })}`),
+  metrics: () => apiFetch('/api/operations/metrics'),
+  auditLogs: (params = {}) => apiFetch(`/api/audit-logs${buildQuery(params)}`),
+  traces: (limit = 25) => apiFetch(`/api/traces${buildQuery({ limit })}`),
+  traceById: id => apiFetch(`/api/traces/${encodeURIComponent(id)}`),
+}
+
+export const aiApi = {
+  chat: payload => apiFetch('/api/chat', { method: 'POST', body: payload }),
+  translate: payload => apiFetch('/api/translate', { method: 'POST', body: payload }),
+}
