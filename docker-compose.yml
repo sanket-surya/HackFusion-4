@@ -1,12 +1,14 @@
 services:
   postgres:
     image: pgvector/pgvector:pg16
+    restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-hackfusion}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-hackfusion_local}
       POSTGRES_DB: ${POSTGRES_DB:-hackfusion}
+    # Bound to localhost only for local dev safety; app connects over internal Docker network.
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -20,18 +22,26 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+    restart: unless-stopped
     ports:
       - "${API_PORT:-8000}:8000"
     environment:
-      APP_ENV: ${APP_ENV:-development}
-      DEMO_MODE: ${DEMO_MODE:-true}
-      DEMO_AUTH_ENABLED: ${DEMO_AUTH_ENABLED:-true}
+      APP_ENV: ${APP_ENV:-production}
+      DEMO_MODE: ${DEMO_MODE:-false}
+      DEMO_AUTH_ENABLED: ${DEMO_AUTH_ENABLED:-false}
       ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-60}
       API_HOST: 0.0.0.0
       API_PORT: 8000
-      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173,http://127.0.0.1:5173}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8000,http://127.0.0.1:8000}
       DATABASE_URL: ${DOCKER_DATABASE_URL:-postgresql+psycopg://${POSTGRES_USER:-hackfusion}:${POSTGRES_PASSWORD:-hackfusion_local}@postgres:5432/${POSTGRES_DB:-hackfusion}}
+      DATABASE_URL_UNPOOLED: ${DATABASE_URL_UNPOOLED:-}
       DB_FALLBACK_TO_SQLITE: ${DB_FALLBACK_TO_SQLITE:-false}
+      # Auth (JWT / JWKS)
+      JWT_SECRET: ${JWT_SECRET:-}
+      JWT_JWKS_URL: ${JWT_JWKS_URL:-}
+      JWT_ISSUER: ${JWT_ISSUER:-}
+      JWT_AUDIENCE: ${JWT_AUDIENCE:-}
+      # AI Providers
       LLM_PROVIDER: ${LLM_PROVIDER:-auto}
       QWEN_API_KEY: ${QWEN_API_KEY:-}
       QWEN_BASE_URL: ${QWEN_BASE_URL:-https://api.groq.com/openai/v1}
@@ -42,18 +52,30 @@ services:
       SARVAM_API_KEY: ${SARVAM_API_KEY:-}
       SARVAM_STT_MODEL: ${SARVAM_STT_MODEL:-saaras:v4}
       SARVAM_API_URL: ${SARVAM_API_URL:-https://api.sarvam.ai/speech-to-text}
+      # ML Sensitive-Case Classifier
       SENSITIVE_CLASSIFIER_ENABLED: ${SENSITIVE_CLASSIFIER_ENABLED:-true}
+      SENSITIVE_CLASSIFIER_THRESHOLD: ${SENSITIVE_CLASSIFIER_THRESHOLD:-}
       SENSITIVE_CLASSIFIER_PATH: ${SENSITIVE_CLASSIFIER_PATH:-backend/app/ml/artifacts/sensitive_classifier.joblib}
-      JWT_SECRET: ${JWT_SECRET:-}
-      JWT_JWKS_URL: ${JWT_JWKS_URL:-}
-      JWT_ISSUER: ${JWT_ISSUER:-}
-      JWT_AUDIENCE: ${JWT_AUDIENCE:-}
+      # Observability (Langfuse)
       LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
       LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
       LANGFUSE_HOST: ${LANGFUSE_HOST:-https://cloud.langfuse.com}
       LANGFUSE_ENABLED: ${LANGFUSE_ENABLED:-true}
+      # Rate Limiting
       INTAKE_RATE_LIMIT_ENABLED: ${INTAKE_RATE_LIMIT_ENABLED:-true}
       INTAKE_RATE_LIMIT_PER_MINUTE: ${INTAKE_RATE_LIMIT_PER_MINUTE:-60}
+      # Email Notifications (disabled | console | smtp | resend)
+      EMAIL_PROVIDER: ${EMAIL_PROVIDER:-disabled}
+      EMAIL_FROM: ${EMAIL_FROM:-noreply@sutra-ai.local}
+      EMAIL_FROM_NAME: ${EMAIL_FROM_NAME:-Sutra AI Grievance Service}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_USE_TLS: ${SMTP_USE_TLS:-true}
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      EMAIL_MAX_RETRIES: ${EMAIL_MAX_RETRIES:-3}
+      EMAIL_RATE_LIMIT_PER_MINUTE: ${EMAIL_RATE_LIMIT_PER_MINUTE:-30}
     volumes:
       - app_local_data:/app/backend/local_data
     depends_on:
@@ -64,7 +86,7 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 20s
+      start_period: 25s
 
 volumes:
   postgres_data:

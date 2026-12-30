@@ -27,7 +27,8 @@ __pycache__/
 .ruff_cache/
 *.egg-info/
 
-# Non-runtime docs / IDE
+# Non-runtime docs / screenshots / IDE
+work/
 .vscode/
 .idea/
 .DS_Store
