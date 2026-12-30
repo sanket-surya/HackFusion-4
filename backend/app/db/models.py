@@ -1,4 +1,4 @@
-"""SQLAlchemy 2.0 ORM models covering all 12 HackFusion grievance tables."""
+"""SQLAlchemy 2.0 ORM models covering all 13 core HackFusion grievance tables."""
 
 from __future__ import annotations
 
@@ -37,6 +37,17 @@ class EmbeddingVectorType(TypeDecorator[list[float]]):
 
     impl = Text
     cache_ok = True
+
+    class Comparator(TypeDecorator.Comparator[list[float]]):
+        """Expose pgvector distance operators (`cosine_distance`, `l2_distance`)."""
+
+        def cosine_distance(self, other: object) -> Any:
+            return self.op("<=>", return_type=Float)(other)
+
+        def l2_distance(self, other: object) -> Any:
+            return self.op("<->", return_type=Float)(other)
+
+    comparator_factory = Comparator
 
     def __init__(self, dim: int = 384) -> None:
         super().__init__()
@@ -84,6 +95,7 @@ class DepartmentDirectory(Base):
     contact_channel: Mapped[str] = mapped_column(String(100), nullable=False)
     mock_webhook_id: Mapped[str] = mapped_column(String(64), nullable=False)
     is_real_contact: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     notes: Mapped[str] = mapped_column(Text, nullable=False)
 
 
@@ -105,6 +117,7 @@ class CategoryMaster(Base):
     identity_hiding: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     default_priority: Mapped[str] = mapped_column(String(16), nullable=False)
     auto_resolution_allowed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     policy_note: Mapped[str] = mapped_column(Text, nullable=False)
 
 
@@ -205,6 +218,8 @@ class Grievance(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now
     )
+
+
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
     )
@@ -232,6 +247,8 @@ class GrievanceEmbedding(Base):
     )
 
 
+
+
 class GrievanceDuplicate(Base):
     """Non-destructive duplicate / related-case relationships and alerts."""
 
@@ -257,6 +274,8 @@ class GrievanceDuplicate(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now
     )
+
+
 
 
 class SlaPrediction(Base):
@@ -313,6 +332,8 @@ class ReviewQueueItem(Base):
     )
 
 
+
+
 class WorkOrder(Base):
     """Controlled simulated work orders (never triggers external email/webhook)."""
 
@@ -333,6 +354,8 @@ class WorkOrder(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now
     )
+
+
 
 
 class AuditLog(Base):
@@ -388,9 +411,20 @@ class Attachment(Base):
     mime_type: Mapped[str] = mapped_column(String(100), nullable=False)
     storage_ref: Mapped[str] = mapped_column(Text, nullable=False)
     redacted: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    sha256_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    perceptual_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    evidence_role: Mapped[str] = mapped_column(String(32), nullable=False, default="citizen")
+    captured_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    gps_lat: Mapped[float | None] = mapped_column(Float, nullable=True)
+    gps_lon: Mapped[float | None] = mapped_column(Float, nullable=True)
+    width: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    height: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    exif_metadata: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now
     )
+
+
 
 
 class SimulatedNotification(Base):
@@ -411,6 +445,86 @@ class SimulatedNotification(Base):
     message_summary: Mapped[str] = mapped_column(Text, nullable=False)
     is_simulated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     dispatched_externally: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+
+
+class UserAccount(Base):
+    """Registered citizen, officer, or administrator account."""
+
+    __tablename__ = "users"
+
+    user_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    email: Mapped[str] = mapped_column(String(255), nullable=False, unique=True, index=True)
+    full_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    role: Mapped[str] = mapped_column(String(32), nullable=False, default="citizen", index=True)
+    department_id: Mapped[str | None] = mapped_column(
+        String(16), ForeignKey("department_directory.department_id"), nullable=True
+    )
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
+    )
+
+
+class RevokedToken(Base):
+    """Revoked JWT token identifiers (JTIs) invalidated via logout."""
+
+    __tablename__ = "revoked_tokens"
+
+    jti: Mapped[str] = mapped_column(String(128), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    revoked_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+
+
+class DepartmentCapability(Base):
+    """Database-driven mapping between departments and categories they may handle."""
+
+    __tablename__ = "department_capabilities"
+    __table_args__ = (
+        UniqueConstraint("department_id", "category_id", name="uq_dept_cat_capability"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    department_id: Mapped[str] = mapped_column(
+        String(16), ForeignKey("department_directory.department_id"), nullable=False, index=True
+    )
+    category_id: Mapped[str] = mapped_column(
+        String(16), ForeignKey("category_master.category_id"), nullable=False, index=True
+    )
+    role_type: Mapped[str] = mapped_column(String(16), nullable=False, default="SUPPORTING")
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+
+
+class GrievanceAssignment(Base):
+    """Full primary & supporting department assignment history per grievance."""
+
+    __tablename__ = "grievance_assignments"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    grievance_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("grievances.grievance_id"), nullable=False, index=True
+    )
+    department_id: Mapped[str] = mapped_column(
+        String(16), ForeignKey("department_directory.department_id"), nullable=False, index=True
+    )
+    assignment_role: Mapped[str] = mapped_column(String(16), nullable=False, default="PRIMARY")
+    assigned_by: Mapped[str] = mapped_column(String(128), nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now
     )

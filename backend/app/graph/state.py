@@ -69,6 +69,10 @@ class GrievanceState(TypedDict, total=False):
     transcript_override: str | None
     transcription_mode: str | None
 
+    # Security prompt-injection guard fields
+    prompt_injection_detected: bool
+    prompt_injection_triggers: list[str]
+
     # Atomic unit-of-work pending persistence buffers
     pending_audit_events: list[dict[str, Any]]
     pending_notifications: list[dict[str, Any]]

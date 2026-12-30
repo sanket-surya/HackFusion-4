@@ -9,20 +9,38 @@ on:
 jobs:
   backend:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres_test_password
+          POSTGRES_DB: sutra_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d sutra_ci"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install backend dependencies
-        run: pip install -r backend/requirements.txt
+      - name: Install backend dependencies (locked constraints)
+        run: pip install -c backend/constraints.txt -r backend/requirements.txt
       - name: Validate datasets
         run: python scripts/seed_datasets.py --validate-only
+      - name: Verify portal static parity
+        run: python scripts/verify_portal.py
       - name: Ruff lint
         run: ruff check --config backend/pyproject.toml backend scripts
       - name: Eval harness
         run: python -m backend.app.evals.run_evals
       - name: Demo scenarios
         run: python scripts/run_demos.py
-      - name: Pytest suite
+      - name: Pytest suite (including PostgreSQL RLS isolation)
+        env:
+          TEST_POSTGRES_URL: postgresql+psycopg://postgres:postgres_test_password@localhost:5432/sutra_ci
         run: pytest backend/tests -v

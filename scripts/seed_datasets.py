@@ -9,6 +9,7 @@ department_directory, category_master, grievance_history, and grievance_embeddin
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -28,7 +29,7 @@ from backend.app.db.models import (
     GrievanceEmbedding,
     GrievanceHistory,
 )
-from backend.app.db.session import get_session_factory, init_db
+from backend.app.db.session import get_session_factory, init_db, system_rls_context
 from backend.app.services.embeddings import compute_embedding
 
 DATASET_CANDIDATES: dict[str, list[str]] = {
@@ -366,9 +367,10 @@ def main() -> int:
     settings = get_settings()
     init_db(settings)
     factory = get_session_factory(settings)
-    with factory() as session:
+    with factory() as session, system_rls_context(session):
         counts = seed_database(session, settings=settings, force_reseed=args.force)
-    print(f"Seeded database ({settings.resolved_database_url}): {counts}")
+    safe_target = re.sub(r"://[^/@\s]+@", "://***@", str(settings.resolved_database_url))
+    print(f"Seeded database ({safe_target}): {counts}")
     return 0
 
 

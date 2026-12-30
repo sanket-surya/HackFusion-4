@@ -7,8 +7,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 COPY backend/requirements.txt ./backend/requirements.txt
+COPY backend/constraints.txt ./backend/constraints.txt
 RUN pip install --upgrade pip \
-    && pip install --no-cache-dir -r backend/requirements.txt
+    && pip install --no-cache-dir -c backend/constraints.txt -r backend/requirements.txt
 
 RUN addgroup --system appuser \
     && adduser --system --ingroup appuser --no-create-home appuser
@@ -16,6 +17,8 @@ RUN addgroup --system appuser \
 COPY backend ./backend
 COPY scripts ./scripts
 COPY db ./db
+COPY Index.html ./
+COPY "Frontend civictriage_municipal_services_portal.html" ./
 COPY *.csv ./
 
 RUN mkdir -p /app/backend/local_data \

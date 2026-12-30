@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from logging.config import fileConfig
 
+from alembic import context
 from sqlalchemy import engine_from_config, pool, text
 
-from alembic import context
 from backend.app.config import get_settings
 from backend.app.db.models import Base
 
@@ -19,7 +19,7 @@ target_metadata = Base.metadata
 
 def _get_url() -> str:
     settings = get_settings()
-    return settings.resolved_database_url
+    return settings.resolved_migration_database_url
 
 
 def run_migrations_offline() -> None:

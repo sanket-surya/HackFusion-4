@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from backend.app.config import Settings
 from backend.app.db.models import CategoryMaster
-from backend.app.ml.sensitive_classifier import predict_sensitivity
+from backend.app.ml.sensitive_classifier import predict_sensitivity_any
 from backend.app.policy.confidence import evaluate_confidence
 from backend.app.schemas.policy import PolicyEvaluationResult
 
@@ -26,6 +26,9 @@ def evaluate_policy_gate(
     location: str | None,
     missing_information: list[str] | None,
     complaint_text: str | None = None,
+    edited_description: str | None = None,
+    taluka: str | None = None,
+    local_require_review: bool = False,
     settings: Settings | None = None,
 ) -> PolicyEvaluationResult:
     """Evaluate deterministic safety and policy rules against DB category_master.
@@ -42,9 +45,8 @@ def evaluate_policy_gate(
     ml_prob: float | None = None
     ml_thresh = 0.5
     ml_model_name = "unavailable"
-    probe_text = (complaint_text or "").strip()
-    if probe_text:
-        ml_pred = predict_sensitivity(probe_text, settings=settings)
+    if (complaint_text or "").strip() or (edited_description or "").strip():
+        ml_pred = predict_sensitivity_any(complaint_text, edited_description, settings=settings)
         if ml_pred.model_loaded:
             ml_flagged = ml_pred.is_sensitive
             ml_prob = ml_pred.probability

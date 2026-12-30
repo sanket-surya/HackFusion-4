@@ -7,10 +7,13 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend.app.db.models import Grievance, ReviewQueueItem
-from backend.app.db.session import get_db
+from backend.app.db.session import get_actor_db
 from backend.app.schemas.review import ReviewActionRequest, ReviewQueueItemOut
 from backend.app.security.auth import ActorContext, get_actor_context, require_officer
-from backend.app.services.grievance_lifecycle import VALID_REVIEW_ACTIONS
+from backend.app.services.grievance_lifecycle import (
+    VALID_REVIEW_ACTIONS,
+    ReviewConflictError,
+)
 from backend.app.services.grievance_lifecycle import (
     act_on_review_item as apply_review_action,
 )
@@ -57,7 +60,7 @@ def _to_out(
 def list_review_queue(
     status: str = Query(default="PENDING", description="Filter by review_status or ALL"),
     actor: ActorContext = Depends(get_actor_context),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_actor_db),
 ) -> list[ReviewQueueItemOut]:
     """List human-review queue items (restricted to officers; basic view masks sensitive body)."""
     role = require_officer(
@@ -92,7 +95,7 @@ def list_review_queue(
 def get_review_queue_item(
     item_id: str,
     actor: ActorContext = Depends(get_actor_context),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_actor_db),
 ) -> ReviewQueueItemOut:
     """Fetch a single review queue entry (restricted to authorised officers)."""
     require_officer(
@@ -111,7 +114,7 @@ def act_on_review_item(
     item_id: str,
     payload: ReviewActionRequest,
     actor: ActorContext = Depends(get_actor_context),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_actor_db),
 ) -> ReviewQueueItemOut:
     """Submit a human officer decision on a review-queue item."""
     require_officer(
@@ -124,6 +127,8 @@ def act_on_review_item(
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ReviewConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return _to_out(item, grievance)

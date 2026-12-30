@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -13,15 +14,18 @@ from backend.app.api.routes.audit import audit_events_to_out
 from backend.app.config import get_settings
 from backend.app.db.models import (
     AuditLog,
+    DepartmentCapability,
     DepartmentDirectory,
     Grievance,
+    GrievanceAssignment,
     GrievanceDuplicate,
     ReviewQueueItem,
     SlaPrediction,
 )
-from backend.app.db.session import get_db
+from backend.app.db.session import get_actor_db
 from backend.app.schemas.audit import AuditEventOut
 from backend.app.schemas.grievance import (
+    AttachmentOut,
     DuplicateMatchOut,
     GrievanceAssignRequest,
     GrievanceOut,
@@ -33,6 +37,11 @@ from backend.app.security.auth import (
     can_view_sensitive,
     get_actor_context,
     require_officer,
+)
+from backend.app.services.attachments import (
+    list_grievance_attachments,
+    load_attachment_content,
+    store_grievance_attachment,
 )
 from backend.app.services.audit import append_audit_event
 from backend.app.services.cache import get_cache
@@ -58,7 +67,7 @@ def list_grievances(
     q: str | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
     actor: ActorContext = Depends(get_actor_context),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_actor_db),
 ) -> list[GrievanceOut]:
     """List submitted grievances; sensitive complaints are redacted for public/citizen viewers."""
     stmt = select(Grievance)
@@ -87,7 +96,7 @@ def list_grievances(
 def get_grievance_detail(
     grievance_id: str,
     actor: ActorContext = Depends(get_actor_context),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_actor_db),
 ) -> GrievanceOut:
     """Fetch a single grievance with role-based redaction and supporting RAG evidence."""
     row = db.get(Grievance, grievance_id)
@@ -127,7 +136,7 @@ def assign_grievance_department(
     grievance_id: str,
     payload: GrievanceAssignRequest,
     actor: ActorContext = Depends(get_actor_context),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_actor_db),
 ) -> GrievanceOut:
     """Assign or re-route a grievance to a valid database department (officer-only)."""
     require_officer(actor)
@@ -136,12 +145,34 @@ def assign_grievance_department(
         raise HTTPException(status_code=404, detail=f"Grievance {grievance_id} not found.")
 
     dept = db.get(DepartmentDirectory, payload.department_id)
-    if dept is None:
+    if dept is None or not dept.is_active:
         raise HTTPException(
             status_code=400,
-            detail=f"Department {payload.department_id} does not exist in department_directory.",
+            detail=f"Department {payload.department_id} does not exist or is inactive.",
         )
 
+    # Mark prior PRIMARY assignment history inactive and append new audit-tracked record
+    prior_primary = db.scalars(
+        select(GrievanceAssignment).where(
+            GrievanceAssignment.grievance_id == row.grievance_id,
+            GrievanceAssignment.assignment_role == "PRIMARY",
+            GrievanceAssignment.is_active.is_(True),
+        )
+    ).all()
+    for prev in prior_primary:
+        prev.is_active = False
+
+    db.add(
+        GrievanceAssignment(
+            id=f"ASG-{uuid4().hex[:10].upper()}",
+            grievance_id=row.grievance_id,
+            department_id=dept.department_id,
+            assignment_role="PRIMARY",
+            assigned_by=actor.user_id,
+            reason=(payload.note or "Officer primary department assignment").strip(),
+            is_active=True,
+        )
+    )
     row.department_id = dept.department_id
     row.department_assigned = dept.department_name
     summary = (
@@ -167,12 +198,117 @@ def assign_grievance_department(
     return build_grievance_out(db, row, viewer_role=actor.role)
 
 
+@router.get("/{grievance_id}/assignments")
+def list_grievance_assignments(
+    grievance_id: str,
+    actor: ActorContext = Depends(get_actor_context),
+    db: Session = Depends(get_actor_db),
+) -> list[dict[str, object]]:
+    """List primary and supporting department assignment history for a grievance."""
+    require_officer(actor, allow_basic=True)
+    row = db.get(Grievance, grievance_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"Grievance {grievance_id} not found.")
+    items = db.scalars(
+        select(GrievanceAssignment)
+        .where(GrievanceAssignment.grievance_id == grievance_id)
+        .order_by(GrievanceAssignment.created_at.desc())
+    ).all()
+    return [
+        {
+            "id": it.id,
+            "grievance_id": it.grievance_id,
+            "department_id": it.department_id,
+            "assignment_role": it.assignment_role,
+            "assigned_by": it.assigned_by,
+            "reason": it.reason,
+            "is_active": it.is_active,
+            "created_at": it.created_at,
+        }
+        for it in items
+    ]
+
+
+@router.post("/{grievance_id}/supporting-departments", status_code=201)
+def add_supporting_department(
+    grievance_id: str,
+    payload: GrievanceAssignRequest,
+    actor: ActorContext = Depends(get_actor_context),
+    db: Session = Depends(get_actor_db),
+) -> dict[str, object]:
+    """Attach an authorized supporting department using DB capability rules (officer-only)."""
+    require_officer(actor)
+    row = db.get(Grievance, grievance_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"Grievance {grievance_id} not found.")
+    did = payload.department_id.strip().upper()
+    dept = db.get(DepartmentDirectory, did)
+    if dept is None or not dept.is_active:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Department {did} does not exist or is inactive.",
+        )
+    if row.category_id:
+        caps = db.scalars(
+            select(DepartmentCapability).where(
+                DepartmentCapability.category_id == row.category_id,
+                DepartmentCapability.is_active.is_(True),
+            )
+        ).all()
+        if caps and not any(c.department_id == did for c in caps):
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    f"Department {did} is not authorized in department_capabilities "
+                    f"for category {row.category_id}."
+                ),
+            )
+    asg = GrievanceAssignment(
+        id=f"ASG-{uuid4().hex[:10].upper()}",
+        grievance_id=row.grievance_id,
+        department_id=did,
+        assignment_role="SUPPORTING",
+        assigned_by=actor.user_id,
+        reason=(payload.note or "Added supporting department for coordination").strip(),
+        is_active=True,
+    )
+    db.add(asg)
+    append_audit_event(
+        db,
+        grievance=row,
+        grievance_id=row.grievance_id,
+        actor_type="OFFICER",
+        actor_name=actor.user_id,
+        action="SUPPORTING_DEPARTMENT_ASSIGNED",
+        output_summary=(
+            f"Added supporting department {did} ({dept.department_name})"
+            + (f" — {payload.note.strip()}" if payload.note else "")
+        ),
+        confidence=row.confidence,
+        policy_result=row.policy_decision,
+        tool_name="assign_supporting_department",
+        tool_result=f"SUPPORTING:{did}",
+    )
+    db.commit()
+    db.refresh(asg)
+    return {
+        "id": asg.id,
+        "grievance_id": asg.grievance_id,
+        "department_id": asg.department_id,
+        "assignment_role": asg.assignment_role,
+        "assigned_by": asg.assigned_by,
+        "reason": asg.reason,
+        "is_active": asg.is_active,
+        "created_at": asg.created_at,
+    }
+
+
 @router.patch("/{grievance_id}/status", response_model=GrievanceOut)
 def update_grievance_status(
     grievance_id: str,
     payload: GrievanceStatusUpdateRequest,
     actor: ActorContext = Depends(get_actor_context),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_actor_db),
 ) -> GrievanceOut:
     """Update grievance status (citizen dispute escalation or officer transition)."""
     row = db.get(Grievance, grievance_id)
@@ -203,21 +339,20 @@ def update_grievance_status(
 
         row.disputed = True
         row.human_review_required = True
-        row.policy_decision = "HUMAN_REVIEW_REQUIRED"
-        row.policy_reason = (
-            f"{row.policy_reason} Citizen marked case as disputed; mandatory human review queued."
-        ).strip()
         row.status = "HUMAN_REVIEW_REQUIRED"
-
-        existing_rev = db.scalars(
+        existing_review = db.scalars(
             select(ReviewQueueItem).where(ReviewQueueItem.grievance_id == row.grievance_id)
-        ).one_or_none()
-        if existing_rev is None:
+        ).first()
+        dispute_reason = (
+            "Citizen disputed grievance: "
+            f"{payload.note.strip() or 'Review requested'}"
+        )
+        if existing_review is None:
             db.add(
                 ReviewQueueItem(
                     id=f"REV-{uuid4().hex[:12].upper()}",
                     grievance_id=row.grievance_id,
-                    reason="Citizen disputed classification or routing decision.",
+                    reason=dispute_reason,
                     priority="HIGH",
                     sensitive=row.sensitive,
                     identity_hiding=row.identity_hiding,
@@ -227,22 +362,25 @@ def update_grievance_status(
                 )
             )
         else:
-            existing_rev.review_status = "PENDING"
-            existing_rev.reason = "Citizen disputed classification or routing decision."
-
+            existing_review.review_status = "PENDING"
+            existing_review.priority = "HIGH"
+            existing_review.reason = dispute_reason
+            existing_review.decision_summary = None
+            existing_review.reviewed_by = None
+            existing_review.reviewed_at = None
         append_audit_event(
             db,
             grievance=row,
             grievance_id=row.grievance_id,
             actor_type="CITIZEN",
             actor_name=actor.user_id,
-            action="CITIZEN_DISPUTE_ESCALATION",
+            action="CITIZEN_DISPUTE_ESCALATED",
             output_summary=(
-                f"Citizen disputed grievance decision ({payload.note.strip() or 'no note'}). "
-                "Routed to mandatory human review."
+                "Citizen disputed outcome; escalated to senior officer review. "
+                + (payload.note.strip() or "No note provided.")
             ),
             confidence=row.confidence,
-            policy_result="HUMAN_REVIEW_REQUIRED",
+            policy_result="ESCALATED_HUMAN_REVIEW",
         )
         db.commit()
         get_cache().invalidate_prefix("hotspots:")
@@ -294,7 +432,7 @@ def update_grievance_status(
 def get_grievance_duplicates(
     grievance_id: str,
     actor: ActorContext = Depends(get_actor_context),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_actor_db),
 ) -> list[DuplicateMatchOut]:
     """Return preserved duplicate / related-case links without merging."""
     row = db.get(Grievance, grievance_id)
@@ -336,7 +474,7 @@ def get_grievance_duplicates(
 def get_grievance_sla(
     grievance_id: str,
     actor: ActorContext = Depends(get_actor_context),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_actor_db),
 ) -> SlaPredictionOut:
     """Return SLA prediction for a grievance (explicitly marked as recommendation)."""
     row = db.get(Grievance, grievance_id)
@@ -386,7 +524,7 @@ def get_grievance_sla(
 def get_grievance_audit_events(
     grievance_id: str,
     actor: ActorContext = Depends(get_actor_context),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_actor_db),
 ) -> list[AuditEventOut]:
     """Return chronological audit trail (concise redacted summaries; zero chain-of-thought)."""
     row = db.get(Grievance, grievance_id)
@@ -399,3 +537,74 @@ def get_grievance_audit_events(
         .order_by(AuditLog.timestamp.asc())
     ).all()
     return audit_events_to_out(db, events, actor)
+
+
+@router.get("/{grievance_id}/attachments", response_model=list[AttachmentOut])
+def get_grievance_attachments(
+    grievance_id: str,
+    actor: ActorContext = Depends(get_actor_context),
+    db: Session = Depends(get_actor_db),
+) -> list[AttachmentOut]:
+    """List evidence attachments for a grievance (redacted on protected records)."""
+    row = db.get(Grievance, grievance_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"Grievance {grievance_id} not found.")
+    return list_grievance_attachments(db, grievance=row, actor=actor, settings=get_settings())
+
+
+@router.post("/{grievance_id}/attachments", response_model=AttachmentOut, status_code=201)
+async def upload_grievance_attachment(
+    grievance_id: str,
+    file: UploadFile = File(...),
+    evidence_role: str = Query(default="citizen"),
+    captured_at: str | None = Query(default=None),
+    gps_lat: float | None = Query(default=None),
+    gps_lon: float | None = Query(default=None),
+    actor: ActorContext = Depends(get_actor_context),
+    db: Session = Depends(get_actor_db),
+) -> AttachmentOut:
+    """Validate and persist a multipart evidence file linked to a grievance."""
+    row = db.get(Grievance, grievance_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"Grievance {grievance_id} not found.")
+    return await store_grievance_attachment(
+        db,
+        grievance=row,
+        upload=file,
+        actor=actor,
+        settings=get_settings(),
+        evidence_role=evidence_role,
+        captured_at=captured_at,
+        gps_lat=gps_lat,
+        gps_lon=gps_lon,
+    )
+
+
+@router.get("/{grievance_id}/attachments/{attachment_id}")
+def download_grievance_attachment(
+    grievance_id: str,
+    attachment_id: str,
+    actor: ActorContext = Depends(get_actor_context),
+    db: Session = Depends(get_actor_db),
+) -> Response:
+    """Download stored evidence bytes cleanly with Content-Disposition: attachment."""
+    row = db.get(Grievance, grievance_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"Grievance {grievance_id} not found.")
+    payload, mime_type, filename = load_attachment_content(
+        db,
+        grievance=row,
+        attachment_id=attachment_id,
+        actor=actor,
+        settings=get_settings(),
+    )
+    ascii_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", filename).strip("._") or "evidence.bin"
+    return Response(
+        content=payload,
+        media_type=mime_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{ascii_name}"',
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+        },
+    )

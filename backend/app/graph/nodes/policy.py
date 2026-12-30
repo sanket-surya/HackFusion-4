@@ -51,7 +51,9 @@ def policy_gate_node(
             description=state.get("description"),
             location=state.get("location"),
             missing_information=state.get("missing_information", []),
-            complaint_text=state.get("original_text") or state.get("description"),
+            complaint_text=state.get("original_text"),
+            edited_description=state.get("description"),
+            taluka=state.get("taluka"),
             settings=cfg,
         )
 

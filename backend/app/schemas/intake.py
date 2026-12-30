@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -18,6 +18,7 @@ class IntakeDraftRequest(BaseModel):
     taluka_hint: str | None = Field(default=None, max_length=100)
     locality_hint: str | None = Field(default=None, max_length=120)
     citizen_id: str = Field(default="demo-citizen", max_length=128)
+    submitted_at_override: str | None = Field(default=None, max_length=64)
 
 
 class IntakeExtractionOutput(BaseModel):
@@ -58,6 +59,8 @@ class IntakeDraftResponse(BaseModel):
     sentiment: str = "CONCERNED"
     affected_scope: str = "LOCALITY"
     missing_information: list[str]
+    clarification_questions: list[str] = Field(default_factory=list)
+    alternative_departments: list[dict[str, Any]] = Field(default_factory=list)
     confidence: float | None
     confidence_level: ConfidenceLevel
     confidence_notice: str
@@ -68,6 +71,8 @@ class IntakeDraftResponse(BaseModel):
     confirmation_required: bool = True
     llm_mode: str
     trace_id: str | None = None
+    prompt_injection_detected: bool = False
+    prompt_injection_triggers: list[str] = Field(default_factory=list)
     data_origin: str = "SYNTHETIC_DEMO"
     is_ai_recommendation: bool = True
     ai_disclaimer: str = (
@@ -88,6 +93,7 @@ class VoiceIntakeRequest(BaseModel):
     taluka_hint: str | None = Field(default=None, max_length=100)
     locality_hint: str | None = Field(default=None, max_length=120)
     citizen_id: str = Field(default="demo-citizen", max_length=128)
+    submitted_at_override: str | None = Field(default=None, max_length=64)
 
 
 class VoiceIntakeResponse(IntakeDraftResponse):

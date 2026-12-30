@@ -12,14 +12,14 @@ from sqlalchemy.orm import Session
 
 from backend.app.config import get_settings
 from backend.app.db.models import CategoryMaster, DepartmentDirectory, Grievance, GrievanceHistory
-from backend.app.db.session import get_db
+from backend.app.db.session import get_db, get_db_runtime_info, system_rls_context
 
 router = APIRouter(tags=["health"])
 
 
 @router.get("/", response_model=None)
 def api_root(request: Request) -> HTMLResponse | JSONResponse:
-    """Serve Sutra Portal for browsers (`Accept: text/html`) or API overview JSON."""
+    """Serve static Sutra portal HTML for browsers or API overview JSON for clients."""
     accept = request.headers.get("accept", "").lower()
     if "text/html" in accept:
         for candidate in ("Index.html", "Frontend civictriage_municipal_services_portal.html"):
@@ -50,6 +50,8 @@ def api_root(request: Request) -> HTMLResponse | JSONResponse:
                 "metrics": "GET /api/operations/metrics",
                 "audit_logs": "GET /api/audit-logs",
                 "traces": "GET /api/traces/{trace_or_grievance_id}",
+                "translate": "POST /api/translate",
+                "chat": "POST /api/chat",
                 "categories": "GET /api/categories",
                 "departments": "GET /api/departments",
             },
@@ -64,17 +66,22 @@ def health_check(db: Session = Depends(get_db)) -> dict[str, object]:
     settings = get_settings()
 
     # --- DB check with latency ---
+    db_runtime = get_db_runtime_info(settings)
     db_status: dict[str, object]
     try:
         t0 = time.perf_counter()
-        categories = db.scalar(select(func.count()).select_from(CategoryMaster)) or 0
-        departments = db.scalar(select(func.count()).select_from(DepartmentDirectory)) or 0
-        history = db.scalar(select(func.count()).select_from(GrievanceHistory)) or 0
-        active_grievances = db.scalar(select(func.count()).select_from(Grievance)) or 0
+        with system_rls_context(db):
+            categories = db.scalar(select(func.count()).select_from(CategoryMaster)) or 0
+            departments = db.scalar(select(func.count()).select_from(DepartmentDirectory)) or 0
+            history = db.scalar(select(func.count()).select_from(GrievanceHistory)) or 0
+            active_grievances = db.scalar(select(func.count()).select_from(Grievance)) or 0
         db_latency_ms = round((time.perf_counter() - t0) * 1000, 2)
         db_status = {
-            "status": "ok",
-            "backend": "postgresql_pgvector" if settings.is_postgres else "sqlite_local_fallback",
+            "status": "degraded" if db_runtime["fallback_active"] else "ok",
+            "backend": db_runtime["active_backend"],
+            "configured_backend": db_runtime["configured_backend"],
+            "fallback_active": db_runtime["fallback_active"],
+            "fallback_reason": db_runtime["fallback_reason"],
             "latency_ms": db_latency_ms,
             "seeded_counts": {
                 "categories": categories,
@@ -190,8 +197,28 @@ def health_check(db: Session = Depends(get_db)) -> dict[str, object]:
     overall = "ok"
     if db_status.get("status") == "error":
         overall = "error"
-    elif llm_status.get("status") == "degraded" or cache_status.get("status") == "degraded":
+    elif (
+        llm_status.get("status") == "degraded"
+        or cache_status.get("status") == "degraded"
+        or ml_status.get("status") not in {"ok", "disabled"}
+    ):
         overall = "degraded"
+
+    # Production deployment readiness diagnostics (never exposes secret values)
+    is_prod = settings.app_env.strip().lower() == "production"
+    jwt_configured = bool(
+        settings.resolved_jwt_secret or settings.jwt_jwks_url.strip()
+    )
+    active_pg = db_runtime["active_backend"] == "postgresql_pgvector"
+    prod_warnings: list[str] = []
+    if settings.demo_auth_enabled:
+        prod_warnings.append("DEMO_AUTH_ENABLED=true allows X-Demo-Role headers.")
+    if not jwt_configured:
+        prod_warnings.append("JWT_SECRET / JWT_JWKS_URL not set.")
+    if not active_pg:
+        prod_warnings.append("Using local SQLite instead of PostgreSQL.")
+    if not settings.redis_url.strip():
+        prod_warnings.append("Using in-memory cache/rate-limit (single-worker only).")
 
     return {
         "status": overall,
@@ -207,6 +234,20 @@ def health_check(db: Session = Depends(get_db)) -> dict[str, object]:
             "langfuse": lf_status,
             "sla_monitor": sla_mon_status,
             "sensitive_classifier": ml_status,
+        },
+        "deployment_readiness": {
+            "app_env": settings.app_env,
+            "postgres_enabled": active_pg,
+            "redis_configured": bool(settings.redis_url.strip()),
+            "jwt_configured": jwt_configured,
+            "demo_auth_enabled": settings.demo_auth_enabled,
+            "production_hardened": bool(
+                is_prod
+                and not settings.demo_auth_enabled
+                and jwt_configured
+                and active_pg
+            ),
+            "warnings": prod_warnings,
         },
         "disclaimer": (
             "All dataset records, SLAs, department contacts, and work orders are synthetic "

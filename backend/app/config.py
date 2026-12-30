@@ -4,11 +4,22 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+from urllib.parse import urlparse
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+def normalize_postgres_url(raw: str) -> str:
+    """Normalize postgresql:// or postgres:// URLs to SQLAlchemy psycopg v3 driver."""
+    clean = raw.strip()
+    if clean.startswith("postgresql://"):
+        return "postgresql+psycopg://" + clean[len("postgresql://") :]
+    if clean.startswith("postgres://"):
+        return "postgresql+psycopg://" + clean[len("postgres://") :]
+    return clean
 
 
 class Settings(BaseSettings):
@@ -27,15 +38,21 @@ class Settings(BaseSettings):
 
     api_host: str = "0.0.0.0"  # noqa: S104
     api_port: int = 8000
-    cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
+    cors_origins: str = (
+        "http://localhost:3000,http://127.0.0.1:3000,"
+        "http://localhost:5173,http://127.0.0.1:5173"
+    )
 
     database_url: str = ""
+    database_url_unpooled: str = ""
+    db_fallback_to_sqlite: bool = True
 
     # Generic JWT / JWKS authentication (OIDC / JWKS / HMAC secrets)
     jwt_secret: str = ""
     jwt_jwks_url: str = ""
     jwt_issuer: str = ""
     jwt_audience: str = ""
+    access_token_expire_minutes: int = Field(default=60, ge=5, le=1440)
 
     llm_provider: str = "auto"
     qwen_api_key: str = ""
@@ -83,11 +100,32 @@ class Settings(BaseSettings):
         return path
 
     @property
-    def resolved_database_url(self) -> str:
-        if self.database_url.strip():
-            return self.database_url.strip()
+    def fallback_sqlite_url(self) -> str:
         db_file = self.resolved_local_data_dir / "grievance_demo.db"
         return f"sqlite:///{db_file.as_posix()}"
+
+    @property
+    def resolved_database_url(self) -> str:
+        raw = self.database_url.strip()
+        if raw:
+            return normalize_postgres_url(raw)
+        return self.fallback_sqlite_url
+
+    @property
+    def resolved_migration_database_url(self) -> str:
+        """Prefer unpooled direct PostgreSQL URL for DDL/Alembic when paired with pooled host."""
+        primary = self.resolved_database_url
+        if not primary.startswith("postgresql"):
+            return primary
+        raw_unpooled = self.database_url_unpooled.strip()
+        if not raw_unpooled:
+            return primary
+        unpooled = normalize_postgres_url(raw_unpooled)
+        p_host = (urlparse(primary).hostname or "").lower()
+        u_host = (urlparse(unpooled).hostname or "").lower()
+        if p_host and u_host and p_host.replace("-pooler.", ".") == u_host:
+            return unpooled
+        return primary
 
     @property
     def resolved_jwt_secret(self) -> str:

@@ -44,6 +44,7 @@ from backend.app.schemas.intake import (
     VoiceIntakeRequest,
     VoiceIntakeResponse,
 )
+from backend.app.security.auth import ActorContext
 
 _COMPILED_GRAPH_CACHE: dict[str, Any] = {}
 _GRAPH_CACHE_LOCK = threading.Lock()
@@ -229,6 +230,35 @@ def _build_draft_response(
             "and policy checks."
         )
 
+    missing_items = list(out_state.get("missing_information", []))
+    clarification_questions = [
+        f"Please provide {item.strip().rstrip('.')}."
+        for item in missing_items
+        if str(item).strip()
+    ]
+    alternative_departments: list[dict[str, Any]] = []
+    if cat is not None:
+        from backend.app.db.models import DepartmentCapability
+
+        caps = session.scalars(
+            select(DepartmentCapability).where(
+                DepartmentCapability.category_id == cat.category_id,
+                DepartmentCapability.is_active.is_(True),
+            )
+        ).all()
+        for cap in caps:
+            if dept is not None and cap.department_id == dept.department_id:
+                continue
+            alt_d = session.get(DepartmentDirectory, cap.department_id)
+            if alt_d is not None and alt_d.is_active:
+                alternative_departments.append(
+                    {
+                        "department_id": alt_d.department_id,
+                        "department_name": alt_d.department_name,
+                        "role_type": cap.role_type,
+                    }
+                )
+
     conf_level = out_state.get("confidence_level", "INVALID")
     return IntakeDraftResponse(
         thread_id=thread_id,
@@ -248,7 +278,9 @@ def _build_draft_response(
         priority=out_state.get("priority", "MEDIUM"),
         sentiment=out_state.get("sentiment", "CONCERNED"),
         affected_scope=out_state.get("affected_scope", "LOCALITY"),
-        missing_information=out_state.get("missing_information", []),
+        missing_information=missing_items,
+        clarification_questions=clarification_questions,
+        alternative_departments=alternative_departments,
         confidence=out_state.get("confidence"),
         confidence_level=conf_level,  # type: ignore[arg-type]
         confidence_notice=confidence_explanation(out_state.get("confidence"), conf_level),  # type: ignore[arg-type]
@@ -259,6 +291,8 @@ def _build_draft_response(
         confirmation_required=True,
         llm_mode=out_state.get("llm_mode", "mock_local_structured"),
         trace_id=out_state.get("trace_id"),
+        prompt_injection_detected=bool(out_state.get("prompt_injection_detected", False)),
+        prompt_injection_triggers=list(out_state.get("prompt_injection_triggers") or []),
     )
 
 
@@ -405,6 +439,7 @@ def run_intake_draft_workflow(
     thread_id = f"thr-{uuid4().hex[:12]}"
     grievance_id = f"GRV-LIVE-{uuid4().hex[:8].upper()}"
 
+    sub_iso = request.submitted_at_override or datetime.now(UTC).isoformat()
     initial_state: GrievanceState = {
         "thread_id": thread_id,
         "grievance_id": grievance_id,
@@ -416,7 +451,7 @@ def run_intake_draft_workflow(
         "locality": request.locality_hint,
         "citizen_confirmed": False,
         "disputed": False,
-        "submission_date": datetime.now(UTC).isoformat(),
+        "submission_date": sub_iso,
         "audit_event_ids": [],
         "errors": [],
         "retrieved_cases": [],
@@ -434,13 +469,14 @@ def run_intake_draft_workflow(
         cfg=cfg,
         run_name="grievance_intake_draft",
     )
-    return _build_draft_response(
+    resp = _build_draft_response(
         session,
         thread_id=thread_id,
         grievance_id=grievance_id,
         out_state=out_state,
         fallback_description=request.complaint_text,
     )
+    return resp
 
 
 def run_voice_intake_draft_workflow(
@@ -454,6 +490,7 @@ def run_voice_intake_draft_workflow(
     thread_id = f"thr-{uuid4().hex[:12]}"
     grievance_id = f"GRV-LIVE-{uuid4().hex[:8].upper()}"
 
+    sub_iso = request.submitted_at_override or datetime.now(UTC).isoformat()
     initial_state: GrievanceState = {
         "thread_id": thread_id,
         "grievance_id": grievance_id,
@@ -469,7 +506,7 @@ def run_voice_intake_draft_workflow(
         "transcript_override": request.transcript_override,
         "citizen_confirmed": False,
         "disputed": False,
-        "submission_date": datetime.now(UTC).isoformat(),
+        "submission_date": sub_iso,
         "audit_event_ids": [],
         "errors": [],
         "retrieved_cases": [],
@@ -494,12 +531,13 @@ def run_voice_intake_draft_workflow(
         out_state=out_state,
         fallback_description=out_state.get("original_text", ""),
     )
-    return VoiceIntakeResponse(
+    resp = VoiceIntakeResponse(
         **draft.model_dump(),
         transcribed_text=out_state["original_text"],
         transcription_mode=str(out_state.get("transcription_mode") or "transcript_supplied"),
         audio_filename=request.audio_filename,
     )
+    return resp
 
 
 def resume_or_submit_grievance(
@@ -507,6 +545,7 @@ def resume_or_submit_grievance(
     request: GrievanceSubmitRequest,
     *,
     settings: Settings | None = None,
+    actor: ActorContext | None = None,
 ) -> GrievanceState:
     """Resume interrupted draft via Command(resume=...) or run intake first, then finish."""
     cfg = settings or get_settings()
@@ -537,6 +576,7 @@ def resume_or_submit_grievance(
             taluka_hint=request.taluka,
             locality_hint=request.locality,
             citizen_id=request.citizen_id,
+            submitted_at_override=request.submitted_at_override,
         )
         draft_resp = run_intake_draft_workflow(session, draft_req, settings=cfg)
         thread_id = draft_resp.thread_id
@@ -552,6 +592,20 @@ def resume_or_submit_grievance(
     snap = graph.get_state(config)
     if not snap or not snap.values:
         raise ValueError(f"No draft checkpoint found for thread_id={thread_id!r}.")
+
+    pre_state = dict(snap.values)
+    if actor is not None and actor.role.strip().lower() == "citizen":
+        owner_id = str(pre_state.get("citizen_id") or "")
+        if owner_id:
+            if actor.auth_mode == "jwt" or actor.user_id != "demo-user":
+                if owner_id != actor.user_id:
+                    raise PermissionError(
+                        "You do not have permission to submit this draft thread."
+                    )
+            elif request.citizen_id != actor.user_id and owner_id != request.citizen_id:
+                raise PermissionError(
+                    "You do not have permission to submit this draft thread."
+                )
 
     resume_payload: dict[str, Any] = {
         "citizen_confirmed": bool(request.citizen_confirmed),
@@ -571,10 +625,11 @@ def resume_or_submit_grievance(
         resume_payload["locality"] = request.locality
     if request.urgency:
         resume_payload["urgency"] = request.urgency
+    if request.submitted_at_override:
+        resume_payload["submitted_at_override"] = request.submitted_at_override
     if "confidence_override" in request.model_fields_set:
         resume_payload["confidence_override"] = request.confidence_override
 
-    pre_state = dict(snap.values)
     trace_session = TraceSession.load_or_create(
         grievance_id=str(pre_state.get("grievance_id") or thread_id),
         trace_id=pre_state.get("trace_id"),

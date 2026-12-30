@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from backend.app.config import get_settings
 from backend.app.db.models import GraphCheckpoint, Grievance
-from backend.app.db.session import get_db
+from backend.app.db.session import get_actor_db
 from backend.app.observability.langfuse_client import list_traces, load_trace
 from backend.app.schemas.audit import TraceRecordOut
 from backend.app.security.auth import ActorContext, can_view_sensitive, get_actor_context
@@ -88,7 +88,7 @@ def _sanitize_trace_for_viewer(
 def get_recent_traces(
     limit: int = Query(default=25, ge=1, le=100),
     actor: ActorContext = Depends(get_actor_context),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_actor_db),
 ) -> list[dict[str, object]]:
     """Return recent observability trace records (sanitized for non-officer viewers)."""
     records = list_traces(settings=get_settings(), limit=limit)
@@ -99,7 +99,7 @@ def get_recent_traces(
 def get_trace_by_id(
     trace_or_grievance_id: str,
     actor: ActorContext = Depends(get_actor_context),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_actor_db),
 ) -> dict[str, object]:
     """Fetch a trace by either Langfuse trace_id (trace-...) or grievance_id (GRV-...)."""
     cfg = get_settings()

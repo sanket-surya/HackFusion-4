@@ -11,15 +11,12 @@ from sqlalchemy.orm import Session
 from backend.app.config import Settings, get_settings
 from backend.app.db.models import CategoryMaster, DepartmentDirectory
 from backend.app.graph.state import GrievanceState
-from backend.app.ml.sensitive_classifier import predict_sensitivity
+from backend.app.ml.sensitive_classifier import predict_sensitivity, predict_sensitivity_any
 from backend.app.observability.langfuse_client import TraceSession
 from backend.app.policy.confidence import evaluate_confidence
-from backend.app.services.intake_llm import (
-    detect_language,
-    extract_location_components,
-    run_structured_intake,
-    transcribe_voice_complaint,
-)
+from backend.app.services.intake_llm import run_structured_intake
+from backend.app.services.intake_nlp import detect_language, extract_location_components
+from backend.app.services.voice_stt import transcribe_voice_complaint
 
 
 def resolve_node_runtime(
@@ -133,10 +130,14 @@ def intake_node(
     )
 
     with trace.observe_step("intake_generation", as_type="generation") as step:
-        lang = detect_language(state["original_text"], state.get("language", "en"))
+        from backend.app.security.prompt_guard import inspect_for_prompt_injection
+
+        guard = inspect_for_prompt_injection(state["original_text"])
+        clean_for_intake = guard.sanitized_text if guard.detected else state["original_text"]
+        lang = detect_language(clean_for_intake, state.get("language", "en"))
         extracted, meta = run_structured_intake(
             db_session,
-            complaint_text=state["original_text"],
+            complaint_text=clean_for_intake,
             language=lang,
             location_hint=state.get("location"),
             taluka_hint=state.get("taluka"),
@@ -150,7 +151,9 @@ def intake_node(
             else None
         )
         dept: DepartmentDirectory | None = (
-            db_session.get(DepartmentDirectory, cat.responsible_department_id) if cat else None
+            db_session.get(DepartmentDirectory, cat.responsible_department_id)
+            if cat and cat.responsible_department_id
+            else None
         )
 
         raw_conf = (
@@ -255,6 +258,28 @@ def intake_node(
         "identity_hiding": bool(cat.identity_hiding) if cat else False,
         "auto_resolution_allowed": bool(cat.auto_resolution_allowed) if cat else False,
         "sla_days": cat.sla_days if cat else None,
+        "prompt_injection_detected": guard.detected,
+        "prompt_injection_triggers": guard.triggers,
+        "pending_audit_events": (
+            list(state.get("pending_audit_events", []))
+            + (
+                [
+                    {
+                        "actor_type": "POLICY_ENGINE",
+                        "actor_name": "prompt-injection-guard",
+                        "model_name": meta.model_name,
+                        "action": "PROMPT_INJECTION_BLOCKED",
+                        "output_summary": guard.security_note,
+                        "confidence": conf,
+                        "policy_result": "BLOCKED_INJECTION",
+                        "tool_name": "prompt_guard",
+                        "tool_result": ",".join(guard.triggers),
+                    }
+                ]
+                if guard.detected
+                else []
+            )
+        ),
         "concise_rationale": extracted.concise_rationale,
         "llm_mode": meta.llm_mode,
         "model_name": meta.model_name,
@@ -322,8 +347,9 @@ def structured_validation_node(
             affected_scope=state.get("affected_scope", "LOCALITY"),
         )
 
-        ml_pred = predict_sensitivity(
-            str(state.get("original_text") or state.get("description") or ""),
+        ml_pred = predict_sensitivity_any(
+            str(state.get("original_text") or ""),
+            str(state.get("description") or ""),
             settings=cfg,
         )
         ml_flagged = bool(ml_pred.model_loaded and ml_pred.is_sensitive)
@@ -332,6 +358,8 @@ def structured_validation_node(
         next_status = "AWAITING_CONFIRMATION" if not state.get("citizen_confirmed") else "CONFIRMED"
 
         dept_out = cat.responsible_department_id if cat else state.get("department_id")
+        eff_sla_days = cat.sla_days if cat else state.get("sla_days")
+
         step.set_result(
             output_data={
                 "valid_category": cat is not None,
@@ -341,7 +369,7 @@ def structured_validation_node(
                 "ml_sensitive_flagged": ml_flagged,
                 "auto_resolution_allowed": auto_res,
                 "department_id": dept_out,
-                "sla_days": cat.sla_days if cat else state.get("sla_days"),
+                "sla_days": eff_sla_days,
                 "priority": resolved_priority,
                 "error_count": len(errors),
                 "next_status": next_status,
@@ -364,8 +392,8 @@ def structured_validation_node(
         "identity_hiding": bool(cat.identity_hiding) if cat else False,
         "auto_resolution_allowed": auto_res,
         "ml_sensitive_flagged": ml_flagged,
-        "department_id": cat.responsible_department_id if cat else state.get("department_id"),
-        "sla_days": cat.sla_days if cat else state.get("sla_days"),
+        "department_id": dept_out,
+        "sla_days": eff_sla_days,
         "priority": resolved_priority,
         "errors": errors,
         "status": next_status,
@@ -377,6 +405,8 @@ def _apply_citizen_resume_edits(
 ) -> GrievanceState:
     """Merge citizen confirmation updates/edits back into GrievanceState cleanly."""
     updated: GrievanceState = {**state}
+    if resume_payload.get("submitted_at_override"):
+        updated["submission_date"] = str(resume_payload["submitted_at_override"])
     if resume_payload.get("description"):
         updated["description"] = str(resume_payload["description"])
     if resume_payload.get("category_id"):

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import logging
+import platform
 import re
+import warnings
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -15,9 +17,11 @@ from typing import Any
 import joblib
 import numpy as np
 import pandas as pd
+import sklearn
 from sklearn.base import clone
 from sklearn.calibration import CalibratedClassifierCV
 from sklearn.ensemble import VotingClassifier
+from sklearn.exceptions import InconsistentVersionWarning
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
@@ -36,7 +40,7 @@ from sklearn.svm import LinearSVC
 
 from backend.app.config import Settings, get_settings
 from backend.app.services.embeddings import expand_and_normalize
-from backend.app.services.intake_llm import _transliterate_to_english, detect_language
+from backend.app.services.intake_nlp import _transliterate_to_english, detect_language
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +73,10 @@ _LEMMA_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         "harassment women safety",
     ),
 ]
+
+
+class ClassifierCompatibilityError(RuntimeError):
+    """Raised when the sensitive-case classifier artifact is incompatible with runtime sklearn."""
 
 
 @dataclass(frozen=True)
@@ -286,10 +294,16 @@ def train_and_save_sensitive_classifier(
 
     model_version = "1.0.0"
     trained_at = datetime.now(UTC).isoformat()
+    runtime_env = {
+        "sklearn_version": sklearn.__version__,
+        "joblib_version": joblib.__version__,
+        "python_version": platform.python_version(),
+    }
     report: dict[str, Any] = {
         "model_name": best_name,
         "model_version": model_version,
         "trained_at": trained_at,
+        **runtime_env,
         "dataset_path": csv_path.name,
         "raw_rows": len(raw_df),
         "deduplicated_rows": len(dedup_df),
@@ -310,6 +324,7 @@ def train_and_save_sensitive_classifier(
         "threshold": best_threshold,
         "model_name": best_name,
         "model_version": model_version,
+        **runtime_env,
         "metrics_summary": report,
     }
     joblib.dump(bundle, out_artifact)
@@ -328,10 +343,25 @@ def _load_bundle(resolved_path: str) -> dict[str, Any] | None:
     if not path.exists():
         logger.warning("Sensitive classifier artifact not found at %s", path)
         return None
-    bundle = joblib.load(path)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", InconsistentVersionWarning)
+        bundle = joblib.load(path)
+    inconsistent_warnings = [
+        str(w.message)
+        for w in caught
+        if w.category is not None and issubclass(w.category, InconsistentVersionWarning)
+    ]
     known_places = bundle.get("known_places") or []
     bundle["_place_regex"] = _compile_place_regex(known_places)
+    bundle["_inconsistent_version_warnings"] = inconsistent_warnings
     return dict(bundle)
+
+
+def _is_bundle_compatible(bundle: dict[str, Any]) -> bool:
+    artifact_sklearn = str(bundle.get("sklearn_version") or "")
+    if not artifact_sklearn or artifact_sklearn != sklearn.__version__:
+        return False
+    return not bool(bundle.get("_inconsistent_version_warnings"))
 
 
 def clear_sensitive_classifier_cache() -> None:
@@ -406,6 +436,29 @@ def predict_sensitivity(
     )
 
 
+def predict_sensitivity_any(
+    *texts: str | None, settings: Settings | None = None
+) -> SensitivePrediction:
+    """Evaluate sensitivity across multiple text variants without cross-dilution.
+
+    Returns the highest-risk prediction across distinct non-empty inputs (e.g. both
+    original_text and a citizen-edited description).
+    """
+    unique_texts: list[str] = []
+    seen: set[str] = set()
+    for raw in texts:
+        cleaned = (raw or "").strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            unique_texts.append(cleaned)
+
+    if not unique_texts:
+        return predict_sensitivity("", settings=settings)
+
+    preds = [predict_sensitivity(t, settings=settings) for t in unique_texts]
+    return max(preds, key=lambda p: (bool(p.is_sensitive), float(p.probability)))
+
+
 def get_classifier_status(settings: Settings | None = None) -> dict[str, object]:
     """Return lightweight classifier status and validation metrics for /api/health."""
     cfg = settings or get_settings()
@@ -423,12 +476,20 @@ def get_classifier_status(settings: Settings | None = None) -> dict[str, object]
 
     summary = bundle.get("metrics_summary", {})
     selected = summary.get("selected_metrics", {})
+    inconsistent_warnings = bundle.get("_inconsistent_version_warnings") or []
+    compatible = _is_bundle_compatible(bundle)
     return {
-        "status": "ok",
+        "status": "ok" if compatible else "incompatible_version",
         "mode": "local_complement_nb",
         "model_loaded": True,
         "model_name": bundle.get("model_name"),
         "model_version": bundle.get("model_version"),
+        "sklearn_version": sklearn.__version__,
+        "artifact_sklearn_version": bundle.get("sklearn_version"),
+        "joblib_version": joblib.__version__,
+        "artifact_joblib_version": bundle.get("joblib_version"),
+        "version_compatible": compatible,
+        "warning_count": len(inconsistent_warnings),
         "threshold": (
             cfg.sensitive_classifier_threshold
             if cfg.sensitive_classifier_threshold is not None
@@ -439,3 +500,39 @@ def get_classifier_status(settings: Settings | None = None) -> dict[str, object]
         "recall": selected.get("recall"),
         "precision": selected.get("precision"),
     }
+
+
+def ensure_classifier_ready(
+    settings: Settings | None = None,
+    *,
+    retrain_on_mismatch: bool = True,
+) -> dict[str, object]:
+    """Verify artifact/runtime scikit-learn compatibility; retrain or raise cleanly on mismatch."""
+    cfg = settings or get_settings()
+    if not getattr(cfg, "sensitive_classifier_enabled", True):
+        return {"status": "disabled", "model_loaded": False}
+
+    status = get_classifier_status(cfg)
+    if status.get("model_loaded") and status.get("version_compatible"):
+        return status
+
+    artifact_path = _resolve_artifact_path(cfg)
+    reason = (
+        f"Sensitive classifier artifact ({status.get('artifact_sklearn_version') or 'missing'}) "
+        f"is incompatible with runtime scikit-learn {sklearn.__version__}."
+    )
+    if not retrain_on_mismatch:
+        raise ClassifierCompatibilityError(reason)
+
+    logger.warning("%s Retraining artifact at %s.", reason, artifact_path)
+    try:
+        train_and_save_sensitive_classifier(artifact_path=artifact_path)
+    except Exception as exc:
+        raise ClassifierCompatibilityError(f"{reason} Auto-retrain failed: {exc}") from exc
+
+    refreshed = get_classifier_status(cfg)
+    if not (refreshed.get("model_loaded") and refreshed.get("version_compatible")):
+        raise ClassifierCompatibilityError(
+            f"Classifier remains incompatible after retrain: {refreshed}"
+        )
+    return refreshed

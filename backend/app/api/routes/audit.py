@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend.app.db.models import AuditLog, Grievance
-from backend.app.db.session import get_db
+from backend.app.db.session import get_actor_db
 from backend.app.schemas.audit import AuditEventOut
 from backend.app.security.auth import (
     ActorContext,
@@ -66,7 +66,7 @@ def list_audit_logs(
     grievance_id: str | None = Query(default=None),
     limit: int = Query(default=100, ge=1, le=500),
     actor: ActorContext = Depends(get_actor_context),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_actor_db),
 ) -> list[AuditEventOut]:
     """List global audit events (officer-only unscoped; sensitive text masked for public)."""
     if grievance_id is None:
@@ -87,7 +87,7 @@ def list_audit_logs(
 def get_audit_logs_for_grievance(
     grievance_id: str,
     actor: ActorContext = Depends(get_actor_context),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_actor_db),
 ) -> list[AuditEventOut]:
     """Return chronological audit trail for a grievance (sensitive details redacted)."""
     stmt = (

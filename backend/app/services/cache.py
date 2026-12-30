@@ -21,6 +21,7 @@ class HybridTTLCache:
         self._lock = threading.Lock()
         self._mem: dict[str, tuple[float, str]] = {}
         self._redis_clients: dict[str, Any] = {}
+        self._redis_retry_after: dict[str, float] = {}
 
     def _get_redis(self, settings: Settings) -> Any | None:
         url = settings.redis_url.strip()
@@ -28,15 +29,20 @@ class HybridTTLCache:
             return None
         if url in self._redis_clients:
             return self._redis_clients[url]
+        now = time.monotonic()
+        if self._redis_retry_after.get(url, 0.0) > now:
+            return None
         try:
             import redis
 
             client = redis.from_url(url, decode_responses=True, socket_connect_timeout=0.5)
             client.ping()
             self._redis_clients[url] = client
+            self._redis_retry_after.pop(url, None)
             return client
         except Exception as exc:
-            logger.debug("Redis unavailable (%s); using in-memory TTL cache.", exc)
+            self._redis_retry_after[url] = now + 30.0
+            logger.debug("Redis unavailable (%s); backing off 30s to in-memory TTL cache.", exc)
             return None
 
     def get_or_compute(

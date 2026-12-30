@@ -31,7 +31,10 @@ ALLOWED_STATUS_VALUES = {
     "ROUTED_OFFICER_REVIEW_RECOMMENDED",
     "IN_PROGRESS",
     "CLARIFICATION_REQUESTED",
+    "REOPENED_ESCALATED",
+    "ESCALATED_TO_SUPERVISOR",
     "ESCALATED_TO_SENIOR_OFFICER",
+    "HUMAN_INTERVENTION_REQUIRED",
     "OFFICER_APPROVED",
     "OFFICER_OVERRIDDEN",
     "RESOLVED",
@@ -39,6 +42,10 @@ ALLOWED_STATUS_VALUES = {
 }
 
 VALID_REVIEW_ACTIONS = {"APPROVE", "OVERRIDE", "REQUEST_INFO", "ESCALATE"}
+
+
+class ReviewConflictError(ValueError):
+    """Raised when attempting an officer review action on an already-processed item."""
 
 _ACTION_TO_REVIEW_STATUS = {
     "APPROVE": "APPROVED",
@@ -96,6 +103,11 @@ def act_on_review_item(
     item = session.get(ReviewQueueItem, item_id)
     if item is None:
         raise LookupError(f"Review queue item {item_id} not found.")
+    if item.review_status != "PENDING":
+        raise ReviewConflictError(
+            f"Review queue item {item_id} is already {item.review_status} "
+            "and cannot be acted on again."
+        )
     grievance = session.get(Grievance, item.grievance_id)
     if grievance is None:
         raise LookupError(f"Grievance {item.grievance_id} not found.")
@@ -113,6 +125,8 @@ def act_on_review_item(
     item.reviewed_at = datetime.now(UTC)
 
     grievance.status = next_status
+    if action == "OVERRIDE" and next_status != "HUMAN_REVIEW_REQUIRED":
+        grievance.human_review_required = False
 
     append_audit_event(
         session,

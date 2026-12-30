@@ -16,11 +16,14 @@ DEMO_ONLY_ROLES = {"citizen", "officer", "officer_basic", "admin"}
 
 @dataclass(frozen=True)
 class ActorContext:
-    """Resolved request identity and role."""
+    """Resolved request identity, role, and optional JWT metadata."""
 
     user_id: str
     role: str
     auth_mode: str
+    department_id: str | None = None
+    jti: str | None = None
+    token_exp: int | None = None
 
 
 @lru_cache(maxsize=4)
@@ -91,10 +94,34 @@ def resolve_actor_context(
             or "citizen"
         )
         sub = str(claims.get("sub") or x_demo_actor or "jwt-user")
+        dept_id = str(claims["department_id"]) if claims.get("department_id") else None
+        jti = str(claims["jti"]) if claims.get("jti") else None
+        token_exp = int(claims["exp"]) if claims.get("exp") is not None else None
+        if jti:
+            from backend.app.db.models import RevokedToken
+            from backend.app.db.session import get_session_factory, system_rls_context
+
+            try:
+                factory = get_session_factory(cfg)
+                with factory() as session, system_rls_context(session):
+                    if session.get(RevokedToken, jti) is not None:
+                        raise HTTPException(
+                            status_code=401,
+                            detail="Token has been revoked. Please sign in again.",
+                        )
+            except HTTPException:
+                raise
+            except Exception as exc:
+                import logging
+
+                logging.getLogger(__name__).warning("Revocation lookup skipped: %s", exc)
         return ActorContext(
             user_id=sub,
             role=str(raw_role).strip().lower(),
             auth_mode="jwt",
+            department_id=dept_id,
+            jti=jti,
+            token_exp=token_exp,
         )
 
     if not cfg.demo_auth_enabled:
@@ -171,4 +198,13 @@ def require_officer(
         *roles,
         detail=detail
         or "Authorised officer role (X-Demo-Role: officer or valid Bearer JWT) is required.",
+    )
+
+
+def require_admin(actor: ActorContext, *, detail: str | None = None) -> str:
+    """Enforce administrator-only authorization."""
+    return require_roles(
+        actor,
+        "admin",
+        detail=detail or "Administrator role is required to perform this action.",
     )

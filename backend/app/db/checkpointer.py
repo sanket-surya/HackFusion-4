@@ -22,6 +22,7 @@ from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 
 from backend.app.db.models import GraphCheckpoint
+from backend.app.db.session import system_rls_context
 
 
 def _encode_typed(val: tuple[str, bytes]) -> list[str]:
@@ -53,36 +54,36 @@ class SqlAlchemyCheckpointSaver(InMemorySaver):
         with self._db_lock:
             if thread_id in self.storage and any(self.storage[thread_id].values()):
                 return
-            with Session(self._bind, expire_on_commit=False) as db:
+            with Session(self._bind, expire_on_commit=False) as db, system_rls_context(db):
                 rows = db.scalars(
                     select(GraphCheckpoint).where(GraphCheckpoint.thread_id == thread_id)
                 ).all()
-            for row in rows:
-                payload = row.state_json or {}
-                lg = payload.get("_lg_checkpoint")
-                if not isinstance(lg, dict):
-                    continue
-                ns = row.checkpoint_ns or ""
-                ckpt_id = row.checkpoint_id
-                ckpt_blob = _decode_typed(lg["checkpoint"])
-                meta_blob = _decode_typed(lg["metadata"])
-                parent_id = row.parent_checkpoint_id
-                self.storage[thread_id][ns][ckpt_id] = (ckpt_blob, meta_blob, parent_id)
+                for row in rows:
+                    payload = row.state_json or {}
+                    lg = payload.get("_lg_checkpoint")
+                    if not isinstance(lg, dict):
+                        continue
+                    ns = row.checkpoint_ns or ""
+                    ckpt_id = row.checkpoint_id
+                    ckpt_blob = _decode_typed(lg["checkpoint"])
+                    meta_blob = _decode_typed(lg["metadata"])
+                    parent_id = row.parent_checkpoint_id
+                    self.storage[thread_id][ns][ckpt_id] = (ckpt_blob, meta_blob, parent_id)
 
-                for blob_item in lg.get("blobs", []):
-                    k, ver, typed = blob_item
-                    self.blobs[(thread_id, ns, str(k), ver)] = _decode_typed(typed)
+                    for blob_item in lg.get("blobs", []):
+                        k, ver, typed = blob_item
+                        self.blobs[(thread_id, ns, str(k), ver)] = _decode_typed(typed)
 
-                outer_key = (thread_id, ns, ckpt_id)
-                for w_item in lg.get("writes", []):
-                    task_id, ch, typed, task_path = w_item
-                    idx = WRITES_IDX_MAP.get(ch, len(self.writes[outer_key]))
-                    self.writes[outer_key][(str(task_id), idx)] = (
-                        str(task_id),
-                        str(ch),
-                        _decode_typed(typed),
-                        str(task_path),
-                    )
+                    outer_key = (thread_id, ns, ckpt_id)
+                    for w_item in lg.get("writes", []):
+                        task_id, ch, typed, task_path = w_item
+                        idx = WRITES_IDX_MAP.get(ch, len(self.writes[outer_key]))
+                        self.writes[outer_key][(str(task_id), idx)] = (
+                            str(task_id),
+                            str(ch),
+                            _decode_typed(typed),
+                            str(task_path),
+                        )
 
     def _persist_checkpoint_row(
         self,
@@ -136,7 +137,7 @@ class SqlAlchemyCheckpointSaver(InMemorySaver):
                 },
             }
 
-            with Session(self._bind, expire_on_commit=False) as db:
+            with Session(self._bind, expire_on_commit=False) as db, system_rls_context(db):
                 db.merge(
                     GraphCheckpoint(
                         thread_id=thread_id,

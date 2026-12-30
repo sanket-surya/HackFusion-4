@@ -19,7 +19,7 @@ from backend.app.db.models import (
     SimulatedNotification,
     WorkOrder,
 )
-from backend.app.db.session import get_db
+from backend.app.db.session import get_actor_db
 from backend.app.schemas.grievance import (
     HotspotOut,
     IncidentClusterOut,
@@ -39,7 +39,7 @@ router = APIRouter(prefix="/api", tags=["operations-intelligence"])
 @router.get("/incidents", response_model=list[IncidentClusterOut])
 def list_incident_clusters(
     actor: ActorContext = Depends(get_actor_context),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_actor_db),
 ) -> list[IncidentClusterOut]:
     """Group duplicate-linked grievances under root incidents without merging or deleting IDs."""
     require_officer(
@@ -156,7 +156,7 @@ def list_simulated_notifications(
     grievance_id: str | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
     actor: ActorContext = Depends(get_actor_context),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_actor_db),
 ) -> list[SimulatedNotificationOut]:
     """List simulated department notification / mock webhook entries (never sent externally)."""
     role = require_officer(
@@ -202,7 +202,8 @@ def list_simulated_notifications(
 @router.get("/analytics/hotspots", response_model=list[HotspotOut])
 def list_taluka_hotspots(
     limit: int = Query(default=15, ge=1, le=50),
-    db: Session = Depends(get_db),
+    actor: ActorContext = Depends(get_actor_context),
+    db: Session = Depends(get_actor_db),
 ) -> list[HotspotOut]:
     """Aggregate synthetic history + live grievances into taluka/locality SLA hotspots."""
     db_key = str(db.bind.url) if db.bind is not None else "default"
@@ -300,8 +301,13 @@ def list_taluka_hotspots(
         )
         return [h.model_dump() for h in hotspots]
 
+    actor_scope = (
+        "privileged"
+        if actor.role in {"officer", "officer_basic", "admin"}
+        else f"{actor.role}:{actor.user_id}"
+    )
     cached = get_cache().get_or_compute(
-        f"hotspots:{db_key}",
+        f"hotspots:{db_key}:{actor_scope}",
         ttl_seconds=30,
         compute=_compute,
     )
@@ -311,7 +317,7 @@ def list_taluka_hotspots(
 @router.get("/operations/metrics", response_model=OperationsMetricsOut)
 @router.get("/analytics/metrics", response_model=OperationsMetricsOut)
 def get_operations_metrics(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_actor_db),
 ) -> OperationsMetricsOut:
     """Return SQL-aggregated operational KPIs across intake, routing, SLA, and circuit breaker."""
     settings = get_settings()

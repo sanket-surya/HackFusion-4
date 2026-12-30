@@ -20,9 +20,12 @@
   - [x] Zero chain-of-thought stored in `audit_logs` or traces
 - [x] **Observability, Database & API**
   - [x] Langfuse v5 OTel tracing wrapper with sanitized local trace fallback (`backend/app/observability/langfuse_client.py`)
-  - [x] PostgreSQL + pgvector + session-GUC RLS SQL migrations (`db/migrations/001_init_schema.sql`, `db/migrations/002_rls_and_indexes.sql`) and Alembic (`backend/alembic/`) with local SQLite default
-- [x] **Frontend UI & Verification & Documentation**
-  - [x] Sutra Municipal Services Portal (`Index.html`, `Frontend civictriage_municipal_services_portal.html`) served directly by FastAPI at `GET /` (browser `Accept: text/html`) and `GET /portal`
-  - [x] `.env.example` provided; zero secrets committed
-  - [x] `pytest` (`47 passed`), `ruff`, `backend.app.evals.run_evals` (`4/4` passing), `scripts/train_sensitive_classifier.py`, and `scripts/run_demos.py` (Scenarios A/B/C) verified across backend & portal routes
-  - [x] Complete documentation suite (`README.md`, `ARCHITECTURE.md`, `SAFETY_AND_RESPONSIBLE_AI.md`, `DATASET_USAGE.md`, `API_DOCUMENTATION.md`, `DEMO_SCRIPT.md`, `TEST_REPORT.md`, `LIMITATIONS.md`) and `.github/workflows/ci.yml`
+  - [x] PostgreSQL + pgvector + transaction-local session-GUC RLS SQL migrations (`db/migrations/001_init_schema.sql`, `db/migrations/002_rls_and_indexes.sql`) wired via `get_actor_db` (`after_begin` + `RESET`, zero permissive `'system'` default) and Alembic (`backend/alembic/`) with local SQLite default
+  - [x] Validated multipart evidence attachment upload/list/download (`POST/GET /api/grievances/{id}/attachments`, `GET /api/grievances/{id}/attachments/{attachment_id}`) with magic-byte checks, 5 MiB limit, and protected-record redaction
+  - [x] Synchronized dependencies (`backend/pyproject.toml`, `backend/requirements.txt`, `backend/constraints.txt`) locking `scikit-learn==1.9.1` & `joblib==1.6.0` plus startup classifier compatibility verification (`ensure_classifier_ready`)
+  - [x] **Sutra AI Frontend, Hybrid Neon DB, Verification & Documentation**
+  - [x] Sutra AI React 19 + Vite PWA (`frontend/dist`, EN/MR/HI, Citizen, Officer, Grounded Chatbot, `/api/translate`) served at `GET /` (`Accept: text/html`), while legacy **Sutra Municipal Services Portal** (`Index.html`, `Frontend civictriage_municipal_services_portal.html`) remains intact at `GET /portal`
+  - [x] Hybrid Neon Lakebase Postgres (`bitter-night-75866704`, `production` branch migrated to `0003_extensions_schema`, seeded `20/30/800/800`) + automatic SQLite offline fallback (`DB_FALLBACK_TO_SQLITE=true`) + all `20` policy ZIP files (`24,000` `policy_cases.csv` rows) verified
+  - [x] `.env.example` & `.neon` / `neon.ts` configured; zero secrets committed
+  - [x] `pytest` (`75 passed, 1 skipped` locally across 18 modules; live PostgreSQL RLS enabled in CI via `TEST_POSTGRES_URL` plus temporary Neon `verify-e2e` write E2E verified), `ruff`, `verify_portal.py`, `verify_policy_cases.py`, `node --test frontend/tests/data.test.js` (`4/4`), Playwright `browser.mjs` & `flows.mjs`, `backend.app.evals.run_evals` (`4/4`), `scripts/train_sensitive_classifier.py`, and `scripts/run_demos.py` (Scenarios A/B/C) verified
+  - [x] Complete documentation suite (`README.md`, `ARCHITECTURE.md`, `SAFETY_AND_RESPONSIBLE_AI.md`, `DATASET_USAGE.md`, `API_DOCUMENTATION.md`, `DEMO_SCRIPT.md`, `TEST_REPORT.md`, `LIMITATIONS.md`) and `.github/workflows/ci.yml` (backend + frontend jobs)

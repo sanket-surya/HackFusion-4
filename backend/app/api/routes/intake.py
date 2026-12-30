@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from backend.app.config import get_settings
 from backend.app.db.models import Grievance
-from backend.app.db.session import get_db
+from backend.app.db.session import get_actor_db
 from backend.app.graph.workflow import (
     resume_or_submit_grievance,
     run_intake_draft_workflow,
@@ -33,21 +33,36 @@ from backend.app.services.grievance_presenter import (
 router = APIRouter(prefix="/api", tags=["intake-and-grievances"])
 
 
+def _bind_citizen_id(
+    payload: IntakeDraftRequest | VoiceIntakeRequest | GrievanceSubmitRequest,
+    actor: ActorContext,
+) -> None:
+    """Bind request citizen_id to authenticated actor identity to prevent spoofing."""
+    if actor.role != "citizen":
+        return
+    if actor.auth_mode == "jwt" or "citizen_id" not in payload.model_fields_set:
+        payload.citizen_id = actor.user_id
+
+
 @router.post("/intake/draft", response_model=IntakeDraftResponse)
 def create_intake_draft(
     payload: IntakeDraftRequest,
-    db: Session = Depends(get_db),
+    actor: ActorContext = Depends(get_actor_context),
+    db: Session = Depends(get_actor_db),
 ) -> IntakeDraftResponse:
     """Create a structured grievance draft and pause for mandatory citizen confirmation."""
+    _bind_citizen_id(payload, actor)
     return run_intake_draft_workflow(db, payload, settings=get_settings())
 
 
 @router.post("/intake/voice", response_model=VoiceIntakeResponse)
 def create_voice_intake_draft(
     payload: VoiceIntakeRequest,
-    db: Session = Depends(get_db),
+    actor: ActorContext = Depends(get_actor_context),
+    db: Session = Depends(get_actor_db),
 ) -> VoiceIntakeResponse:
     """Transcribe voice complaint inside LangGraph and create a structured draft."""
+    _bind_citizen_id(payload, actor)
     return run_voice_intake_draft_workflow(db, payload, settings=get_settings())
 
 
@@ -55,7 +70,7 @@ def create_voice_intake_draft(
 def get_citizen_grievance_status(
     grievance_id: str,
     actor: ActorContext = Depends(get_actor_context),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_actor_db),
 ) -> CitizenStatusOut:
     """Return citizen-facing status, SLA countdown, work orders, and audit timeline."""
     row = db.get(Grievance, grievance_id)
@@ -68,11 +83,16 @@ def get_citizen_grievance_status(
 def submit_grievance(
     payload: GrievanceSubmitRequest,
     actor: ActorContext = Depends(get_actor_context),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_actor_db),
 ) -> GrievanceOut:
     """Confirm and submit grievance through LangGraph policy, RAG, duplicate, SLA, and actions."""
+    _bind_citizen_id(payload, actor)
     try:
-        final_state = resume_or_submit_grievance(db, payload, settings=get_settings())
+        final_state = resume_or_submit_grievance(
+            db, payload, settings=get_settings(), actor=actor
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

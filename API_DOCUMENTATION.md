@@ -17,10 +17,10 @@ Demo role headers used for verification (when `DEMO_AUTH_ENABLED=true`):
 
 ## Conversational Intake (Text & Voice), Tracking & Submission
 
-- `POST /api/intake/draft` — Creates structured draft (`IntakeDraftResponse`) and pauses on LangGraph `interrupt()`.
-- `POST /api/intake/voice` — Transcribes audio/transcript (`mock` or Gemini audio) and creates a structured draft (`VoiceIntakeResponse`).
-- `GET /api/intake/status/{grievance_id}` — Citizen-facing status, work-order IDs, SLA countdown, and redacted audit timeline (`CitizenStatusOut`).
-- `POST /api/grievances` — Resumes paused draft via `Command(resume=...)` (or creates + submits directly) through policy, RAG, duplicates, SLA, and routing/review actions.
+- `POST /api/intake/draft` — Creates structured draft (`IntakeDraftResponse`, Groq Qwen 3.8 27B primary / Gemini fallback / offline local structured) and pauses on LangGraph `interrupt()`.
+- `POST /api/intake/voice` — Transcribes audio (`Sarvam saaras:v4` -> `Gemini audio` -> local mock) inside LangGraph and creates a structured draft (`VoiceIntakeResponse`).
+- `GET /api/intake/status/{grievance_id}` — Citizen-facing status, work-order IDs, SLA countdown, and redacted audit timeline (`CitizenStatusOut`; masks category/department/timeline metadata on protected records for unauthorized viewers).
+- `POST /api/grievances` — Resumes paused draft via `Command(resume=...)` (with citizen thread ownership verification) or creates + submits directly through policy, RAG, duplicates, SLA, and routing/review actions.
 
 ## Grievances, Evidence, Duplicates, SLA & Audit
 
@@ -31,6 +31,9 @@ Demo role headers used for verification (when `DEMO_AUTH_ENABLED=true`):
 - `GET /api/grievances/{grievance_id}/duplicates` — Non-destructive duplicate links (`403` for non-officers on sensitive cases).
 - `GET /api/grievances/{grievance_id}/sla` — SLA due date and risk recommendation (`is_recommendation=true`).
 - `GET /api/grievances/{grievance_id}/audit` — Chronological audit events (redacted when protected).
+- `GET /api/grievances/{grievance_id}/attachments` — Lists validated evidence attachments (`redacted_for_viewer` masks filenames/URLs on protected grievances).
+- `POST /api/grievances/{grievance_id}/attachments` (`201`) — Uploads multipart evidence (`PNG`, `JPG`, `WEBP`, `GIF`, `PDF`, `TXT`, max 5 MiB) with magic-byte verification (owner or officer).
+- `GET /api/grievances/{grievance_id}/attachments/{attachment_id}` — Downloads attachment bytes cleanly (`Content-Disposition: attachment`, owner or officer on protected records).
 
 ## Officer Review Queue, Work Orders, Operations & Observability
 
@@ -44,3 +47,15 @@ Demo role headers used for verification (when `DEMO_AUTH_ENABLED=true`):
 - `GET /api/incidents` & `GET /api/notifications` (officer-only) — Non-destructive incident clusters and simulated notification log.
 - `GET /api/audit-logs?grievance_id=&limit=100` & `GET /api/audit-logs/{grievance_id}` — Global (`officer` only when unscoped) and per-grievance audit logs (sensitive entries redacted).
 - `GET /api/traces?limit=25` and `GET /api/traces/{trace_or_grievance_id}` — Sanitized Langfuse / local fallback traces (supports lookup by `trace_id` or `grievance_id`, including paused drafts).
+
+## HackFusion 4.0 Extensions (Policy Updates, Prompt Guard, Tasks/Loops, Evidence, Connectivity, Root Causes, Escalation)
+
+- `GET /api/policies/current` & `GET /api/policies/history` — Active policy snapshot (`V1`/`V2`/`V3`/`V4`), dynamic `fields.csv` definitions, `local_rules` count, and activation/rejection history log.
+- `POST /api/policies/activate` (officer-only) — Atomic live activation of versioned CSV snapshots (`V2`–`V4` or custom bundle) with strict pre-write validation (`422` row/cause rollback on error), zero-restart rule replacement, and open-case re-evaluation without duplicating work orders.
+- `POST /api/policies/grievances/{grievance_id}/answers` — Submit missing or updated dynamic `answers_json` fields without restarting the grievance.
+- `GET /api/grievances/{grievance_id}/tasks` & `POST /api/grievances/{grievance_id}/tasks` (create is officer-only) — Linked multi-department tasks with DAG `depends_on_task_ids` (`BLOCKED`/`READY`/`IN_PROGRESS`/`COMPLETED`/`LOOP_HALTED`).
+- `PATCH /api/tasks/{task_id}/status` & `POST /api/tasks/{task_id}/transfer` (officer-only) — Advances dependencies automatically; halts unchanged circular `A -> B -> A` transfers and assigns senior coordination cell (`D020`).
+- `POST /api/grievances/{grievance_id}/verify-repair` (officer-only) & `GET /api/grievances/{grievance_id}/verifications` — Compares before/after repair images, SHA-256 reuse, perceptual/crop similarity, and EXIF GPS/timestamps; routes doubtful or plausible repairs to human review (`AI alone cannot prove repair`).
+- `POST /api/grievances/check-silent` (officer-only) — Sends reminders for unanswered drafts/clarifications and escalates silent urgent cases to human attention (silence never auto-closes).
+- `GET /api/analytics/root-causes` — Separates single-event concurrent bursts (`SINGLE_INCIDENT_CLUSTER`) from recurring multi-month infrastructure defects (`RECURRING_ROOT_CAUSE_SUSPECTED`) with uncertainty notes and preventive inspection proposals.
+- `POST /api/grievances/{grievance_id}/escalate-check` (officer-only) — Simulated/real clock SLA & escalation ladder evaluator (`Duty Officer -> Supervisor -> Senior Officer -> HUMAN_INTERVENTION_REQUIRED`) processing each trigger once while preserving original `submission_date` and evidence.

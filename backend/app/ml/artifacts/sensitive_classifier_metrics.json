@@ -1,7 +1,10 @@
 {
   "model_name": "complement_nb",
   "model_version": "1.0.0",
-  "trained_at": "2026-12-09T05:09:07.300104+00:00",
+  "trained_at": "2026-12-09T18:42:17.105199+00:00",
+  "sklearn_version": "1.9.1",
+  "joblib_version": "1.6.0",
+  "python_version": "3.12.7",
   "dataset_path": "mock_grievance_history (1).csv",
   "raw_rows": 800,
   "deduplicated_rows": 690,

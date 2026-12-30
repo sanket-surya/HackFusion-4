@@ -2,18 +2,28 @@
 
 from __future__ import annotations
 
+import json
+import re
+import tomllib
+import warnings
 from pathlib import Path
 
+import joblib
 import pytest
+import sklearn
 from fastapi.testclient import TestClient
+from sklearn.exceptions import InconsistentVersionWarning
 from sqlalchemy.orm import Session
 
 from backend.app.config import Settings, get_settings
 from backend.app.db.session import get_session_factory, init_db
 from backend.app.main import create_app
 from backend.app.ml.sensitive_classifier import (
+    DEFAULT_ARTIFACT_PATH,
     DEFAULT_METRICS_PATH,
+    ClassifierCompatibilityError,
     clear_sensitive_classifier_cache,
+    ensure_classifier_ready,
     get_classifier_status,
     predict_sensitivity,
 )
@@ -183,3 +193,80 @@ def test_end_to_end_intake_ml_guardrail_and_health_endpoint(
     finally:
         get_settings.cache_clear()
         clear_sensitive_classifier_cache()
+
+
+def test_artifact_loads_cleanly_and_records_runtime_versions() -> None:
+    clear_sensitive_classifier_cache()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", InconsistentVersionWarning)
+        bundle = joblib.load(DEFAULT_ARTIFACT_PATH)
+    inconsistent = [w for w in caught if issubclass(w.category, InconsistentVersionWarning)]
+    assert inconsistent == []
+    assert bundle.get("sklearn_version") == sklearn.__version__
+    assert bundle.get("joblib_version") == joblib.__version__
+
+    metrics = json.loads(DEFAULT_METRICS_PATH.read_text(encoding="utf-8"))
+    assert metrics["sklearn_version"] == sklearn.__version__
+    assert metrics["joblib_version"] == joblib.__version__
+    assert metrics["python_version"]
+
+    status = ensure_classifier_ready(retrain_on_mismatch=False)
+    assert status["status"] == "ok"
+    assert status["version_compatible"] is True
+    assert status["warning_count"] == 0
+
+
+def test_ensure_classifier_ready_detects_version_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stale_path = tmp_path / "stale_classifier.joblib"
+    bundle = joblib.load(DEFAULT_ARTIFACT_PATH)
+    bundle["sklearn_version"] = "0.0.0-stale"
+    joblib.dump(bundle, stale_path)
+
+    monkeypatch.setenv("SENSITIVE_CLASSIFIER_PATH", str(stale_path))
+    get_settings.cache_clear()
+    clear_sensitive_classifier_cache()
+    try:
+        status = get_classifier_status()
+        assert status["status"] == "incompatible_version"
+        assert status["version_compatible"] is False
+        with pytest.raises(ClassifierCompatibilityError):
+            ensure_classifier_ready(retrain_on_mismatch=False)
+    finally:
+        get_settings.cache_clear()
+        clear_sensitive_classifier_cache()
+
+
+def test_dependency_manifests_are_synchronized_and_constrained() -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    pyproject_text = (repo_root / "backend" / "pyproject.toml").read_text(encoding="utf-8")
+    pyproject = tomllib.loads(pyproject_text)
+    project_specs = list(pyproject["project"]["dependencies"]) + list(
+        pyproject["project"]["optional-dependencies"]["dev"]
+    )
+    req_text = (repo_root / "backend" / "requirements.txt").read_text(encoding="utf-8")
+    req_lines = [
+        line.strip()
+        for line in req_text.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert req_lines == project_specs
+
+    constraints_text = (repo_root / "backend" / "constraints.txt").read_text(encoding="utf-8")
+    constraints: dict[str, str] = {}
+    for line in constraints_text.splitlines():
+        clean = line.strip()
+        if not clean or clean.startswith("#"):
+            continue
+        assert "==" in clean, f"Constraint entry must use exact == pin: {clean}"
+        pkg, ver = clean.split("==", 1)
+        constraints[pkg.strip().lower()] = ver.strip()
+
+    for spec in project_specs:
+        base_pkg = re.split(r"[><=!;\[]", spec, maxsplit=1)[0].strip().lower()
+        assert base_pkg in constraints, f"Missing constraint pin in constraints.txt for {base_pkg}"
+
+    assert constraints["scikit-learn"] == sklearn.__version__
+    assert constraints["joblib"] == joblib.__version__
+

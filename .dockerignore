@@ -1,0 +1,34 @@
+# Git and virtual environments
+.git/
+.venv/
+venv/
+.neon
+node_modules/
+frontend/node_modules/
+frontend/dist/
+frontend/work/
+
+# Secrets & local runtime state (never bake local secrets/SQLite DBs into image)
+.env
+.env.*
+!.env.example
+backend/local_data/
+*.db
+*.sqlite
+*.sqlite3
+logs/
+
+# Python caches & build artifacts
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# Non-runtime docs / IDE
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

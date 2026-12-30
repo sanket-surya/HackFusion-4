@@ -7,7 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend.app.db.models import CategoryMaster, DepartmentDirectory, Grievance, WorkOrder
-from backend.app.db.session import get_db
+from backend.app.db.session import get_actor_db
 from backend.app.schemas.grievance import WorkOrderCreateRequest, WorkOrderOut
 from backend.app.security.auth import (
     ActorContext,
@@ -27,7 +27,7 @@ def list_work_orders(
     grievance_id: str | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
     actor: ActorContext = Depends(get_actor_context),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_actor_db),
 ) -> list[WorkOrderOut]:
     """List controlled simulated work orders (redacting summaries for protected grievances)."""
     stmt = select(WorkOrder)
@@ -70,7 +70,7 @@ def list_work_orders(
 def create_work_order(
     payload: WorkOrderCreateRequest,
     actor: ActorContext = Depends(get_actor_context),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_actor_db),
 ) -> WorkOrderOut:
     """Manually issue a controlled simulated work order (officer-only)."""
     require_officer(actor, detail="Creating a work order requires an authorised officer.")

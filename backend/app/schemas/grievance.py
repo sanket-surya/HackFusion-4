@@ -84,6 +84,7 @@ class GrievanceSubmitRequest(BaseModel):
     citizen_confirmed: bool = True
     disputed: bool = False
     citizen_id: str = "demo-citizen"
+    submitted_at_override: str | None = None
     # Optional override used for automated testing of malformed/missing/low confidence
     confidence_override: Any = None
 
@@ -229,6 +230,27 @@ class CitizenStatusOut(BaseModel):
     estimated_resolution_date: datetime | None = None
     redacted_for_viewer: bool = False
     timeline: list[TimelineStepOut] = Field(default_factory=list)
+
+
+class AttachmentOut(BaseModel):
+    """Persisted evidence attachment metadata with viewer-aware protected redaction."""
+
+    id: str
+    grievance_id: str
+    filename: str
+    mime_type: str
+    size_bytes: int | None = None
+    redacted: bool = False
+    redacted_for_viewer: bool = False
+    download_url: str | None = None
+    evidence_role: str = "citizen"
+    sha256_hash: str | None = None
+    captured_at: datetime | None = None
+    gps_lat: float | None = None
+    gps_lon: float | None = None
+    width: int | None = None
+    height: int | None = None
+    created_at: datetime
 
 
 class OperationsMetricsOut(BaseModel):

@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from backend.app.config import Settings, get_settings
 from backend.app.db.models import CategoryMaster, Grievance
+from backend.app.db.session import system_rls_context
 from backend.app.services.audit import append_audit_event
 from backend.app.services.cache import get_cache
 from backend.app.services.sla import calculate_sla_status
@@ -73,7 +74,7 @@ def _run_sla_monitor_tick(
     checked = updated = overdue = 0
 
     try:
-        with session_factory() as session:
+        with session_factory() as session, system_rls_context(session):
             cat_sla_map = {
                 c.category_id: int(c.sla_days)
                 for c in session.scalars(select(CategoryMaster)).all()

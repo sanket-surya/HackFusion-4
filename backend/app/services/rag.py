@@ -169,12 +169,20 @@ def retrieve_supporting_cases(
         if hybrid_score > 0.15:
             scored.append((hybrid_score, row))
 
+    from backend.app.security.prompt_guard import inspect_for_prompt_injection
+
     scored.sort(key=lambda item: item[0], reverse=True)
     results: list[dict[str, object]] = []
     for score, row in scored[:top_k]:
         summary = row.redacted_summary
+        sanitized_flag = False
         if row.sensitive and not summary.startswith("[REDACTED"):
             summary = f"[REDACTED SENSITIVE RECORD] Category {row.category_id} in {row.taluka}"
+        elif not summary.startswith("[REDACTED"):
+            guard = inspect_for_prompt_injection(summary)
+            if guard.detected:
+                summary = guard.sanitized_text
+                sanitized_flag = True
         results.append(
             {
                 "grievance_id": row.grievance_id,
@@ -188,6 +196,7 @@ def retrieve_supporting_cases(
                 ),
                 "status": row.status,
                 "similarity": round(float(score), 4),
+                "prompt_injection_sanitized": sanitized_flag,
                 "evidence_notice": EVIDENCE_NOTICE,
             }
         )

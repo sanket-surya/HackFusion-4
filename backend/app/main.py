@@ -1,89 +1,67 @@
-"""FastAPI application entrypoint."""
+"""FastAPI application entrypoint using modular core, middleware, API, ML, and task layers."""
 
 from __future__ import annotations
 
-import math
-import threading
-import time
-from collections import defaultdict, deque
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from uuid import uuid4
+from pathlib import Path
 
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 
 from backend.app.api.routes.audit import router as audit_router
+from backend.app.api.routes.auth import router as auth_router
 from backend.app.api.routes.catalog import router as catalog_router
+from backend.app.api.routes.chat import router as chat_router
 from backend.app.api.routes.grievances import router as grievances_router
 from backend.app.api.routes.health import router as health_router
 from backend.app.api.routes.intake import router as intake_router
 from backend.app.api.routes.operations import router as operations_router
 from backend.app.api.routes.review_queue import router as review_queue_router
 from backend.app.api.routes.traces import router as traces_router
+from backend.app.api.routes.translation import router as translation_router
 from backend.app.api.routes.work_orders import router as work_orders_router
-from backend.app.config import get_settings
-from backend.app.db.session import get_session_factory, init_db
+from backend.app.core.config import get_settings
+from backend.app.core.exceptions import DomainError
+from backend.app.core.logging import configure_logging
+from backend.app.db.session import get_session_factory, init_db, system_rls_context
+from backend.app.middleware import install_correlation_middleware, install_rate_limit_middleware
+from backend.app.ml.model_loader import ensure_classifier_ready
+from backend.app.tasks import start_sla_monitor, stop_sla_monitor
 from scripts.seed_datasets import seed_database
+
+_SPA_PREFIXES = ("citizen", "complaints", "track", "drafts", "officer", "login")
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    """Initialize schema, seed reference datasets, and start background services."""
+    """Initialize schema, seed reference datasets, validate ML model, and start scheduler."""
+    configure_logging()
     settings = get_settings()
     init_db(settings)
     factory = get_session_factory(settings)
-    with factory() as session:
+    with factory() as session, system_rls_context(session):
         seed_database(session, settings=settings)
 
-    # Start background SLA monitor (gracefully degrades if apscheduler not installed)
-    from backend.app.services.sla_monitor import start_sla_monitor, stop_sla_monitor
+    # Load and validate ML sensitive-case classifier once on startup
+    ensure_classifier_ready(settings)
 
+    # Start background SLA monitor (gracefully degrades if apscheduler not installed)
     scheduler = start_sla_monitor(factory, settings)
     yield
     stop_sla_monitor(scheduler)
 
 
-_RATE_LIMITED_INTAKE_PATHS = frozenset({"/api/intake/draft", "/api/intake/voice"})
-
-
-class _SlidingWindowRateLimiter:
-    """Thread-safe in-memory sliding-window rate limiter keyed by client IP."""
-
-    def __init__(self, max_requests: int, window_seconds: float = 60.0) -> None:
-        self.max_requests = max_requests
-        self.window_seconds = window_seconds
-        self._lock = threading.Lock()
-        self._hits: dict[str, deque[float]] = defaultdict(deque)
-
-    def allow(self, client_key: str) -> tuple[bool, int]:
-        """Record a hit if within limit; return (allowed, retry_after_seconds)."""
-        now = time.monotonic()
-        cutoff = now - self.window_seconds
-        with self._lock:
-            bucket = self._hits[client_key]
-            while bucket and bucket[0] <= cutoff:
-                bucket.popleft()
-            if len(bucket) >= self.max_requests:
-                retry_after = max(1, math.ceil(self.window_seconds - (now - bucket[0])))
-                return False, retry_after
-            bucket.append(now)
-            return True, 0
-
-
 def create_app() -> FastAPI:
     """Create configured FastAPI application."""
     settings = get_settings()
-    rate_limiter = _SlidingWindowRateLimiter(
-        max_requests=settings.intake_rate_limit_per_minute,
-        window_seconds=60.0,
-    )
     app = FastAPI(
         title=settings.app_name,
-        version="0.1.0",
+        version="0.2.0",
         description=(
-            "HackFusion 4.0 Agentic AI for Intelligent Grievance Redressal. "
+            "Sutra AI (HackFusion 4.0) — Agentic AI for Intelligent Grievance Redressal. "
             "Synthetic hackathon prototype; external contacts/webhooks are never contacted."
         ),
         lifespan=lifespan,
@@ -95,49 +73,23 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    install_rate_limit_middleware(
+        app,
+        enabled=settings.intake_rate_limit_enabled,
+        max_requests_per_minute=settings.intake_rate_limit_per_minute,
+    )
+    install_correlation_middleware(app)
 
-    @app.middleware("http")
-    async def intake_rate_limit_middleware(
-        request: Request,
-        call_next: Callable[[Request], Awaitable[Response]],
-    ) -> Response:
-        if (
-            settings.intake_rate_limit_enabled
-            and request.method != "OPTIONS"
-            and request.url.path in _RATE_LIMITED_INTAKE_PATHS
-        ):
-            client_ip = request.client.host if request.client else "unknown"
-            allowed, retry_after = rate_limiter.allow(client_ip)
-            if not allowed:
-                return JSONResponse(
-                    status_code=429,
-                    content={
-                        "detail": (
-                            "Intake rate limit exceeded. Please wait before submitting again."
-                        )
-                    },
-                    headers={"Retry-After": str(retry_after)},
-                )
-        return await call_next(request)
-
-    @app.middleware("http")
-    async def request_correlation_middleware(
-        request: Request,
-        call_next: Callable[[Request], Awaitable[Response]],
-    ) -> Response:
-        req_id = request.headers.get("X-Request-ID") or f"req-{uuid4().hex[:12]}"
-        start = time.perf_counter()
-        response = await call_next(request)
-        elapsed_ms = (time.perf_counter() - start) * 1000.0
-        response.headers["X-Request-ID"] = req_id
-        response.headers["X-Process-Time-Ms"] = f"{elapsed_ms:.2f}"
-        return response
+    @app.exception_handler(DomainError)
+    async def domain_error_handler(_request: Request, exc: DomainError) -> JSONResponse:
+        return JSONResponse(status_code=exc.status_code, content={"detail": exc.message})
 
     @app.exception_handler(ValueError)
     async def domain_value_error_handler(_request: Request, exc: ValueError) -> JSONResponse:
         return JSONResponse(status_code=400, content={"detail": str(exc)})
 
     app.include_router(health_router)
+    app.include_router(auth_router)
     app.include_router(catalog_router)
     app.include_router(intake_router)
     app.include_router(grievances_router)
@@ -146,6 +98,29 @@ def create_app() -> FastAPI:
     app.include_router(operations_router)
     app.include_router(audit_router)
     app.include_router(traces_router)
+    app.include_router(translation_router)
+    app.include_router(chat_router)
+
+    dist_dir = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+    assets_dir = dist_dir / "assets"
+    if assets_dir.is_dir():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="frontend-assets")
+
+    @app.get("/{spa_path:path}", response_class=HTMLResponse, include_in_schema=False)
+    def serve_frontend_spa(spa_path: str, request: Request) -> HTMLResponse:
+        clean = spa_path.lstrip("/")
+        if (
+            dist_dir.joinpath("index.html").is_file()
+            and any(clean == p or clean.startswith(f"{p}/") for p in _SPA_PREFIXES)
+            and "text/html" in request.headers.get("accept", "").lower()
+        ):
+            return HTMLResponse(
+                content=dist_dir.joinpath("index.html").read_text(encoding="utf-8"),
+                status_code=200,
+                headers={"Cache-Control": "no-cache"},
+            )
+        raise HTTPException(status_code=404, detail="Not Found")
+
     return app
 
 

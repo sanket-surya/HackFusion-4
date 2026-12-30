@@ -215,6 +215,8 @@ def test_workflow_idempotency_priority_sync_and_middleware(
         browser_root = client.get("/", headers={"Accept": "text/html,application/xhtml+xml"})
         assert browser_root.status_code == 200
         assert "Sutra" in browser_root.text
+        spa_officer = client.get("/officer", headers={"Accept": "text/html,application/xhtml+xml"})
+        assert spa_officer.status_code in {200, 404}
         portal_page = client.get("/portal")
         assert portal_page.status_code == 200
         assert "/api/intake/draft" in portal_page.text
@@ -400,4 +402,153 @@ def test_agent_trace_io_hierarchy_timing_and_sensitive_redaction(
         for sp in basic_trace["spans"]:
             assert sp["input"] is None
             assert sp["output"] is None
+    get_settings.cache_clear()
+
+
+def test_hotspots_cache_scoped_and_review_dispute_lifecycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from backend.app.services.cache import get_cache
+
+    db_path = tmp_path / "p_bug_fixes.db"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_path.as_posix()}")
+    monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("LLM_PROVIDER", "mock")
+    monkeypatch.setenv("DEMO_AUTH_ENABLED", "true")
+    get_settings.cache_clear()
+    cache = get_cache()
+    cache.invalidate_prefix("hotspots:")
+    seen_keys: list[str] = []
+    orig_get_or_compute = cache.get_or_compute
+
+    def _spy_get_or_compute(key: str, **kwargs: object) -> object:
+        seen_keys.append(key)
+        return orig_get_or_compute(key, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cache, "get_or_compute", _spy_get_or_compute)
+
+    app = create_app()
+    with TestClient(app) as client:
+        # 1. Hotspots cache keys are isolated between citizen and officer scopes.
+        res_cit = client.get(
+            "/api/analytics/hotspots",
+            headers={"X-Demo-Role": "citizen", "X-Demo-Actor": "citizen-cache-1"},
+        )
+        assert res_cit.status_code == 200
+        res_off = client.get(
+            "/api/analytics/hotspots",
+            headers={"X-Demo-Role": "officer", "X-Demo-Actor": "officer-cache-1"},
+        )
+        assert res_off.status_code == 200
+        assert any(k.endswith(":citizen:citizen-cache-1") for k in seen_keys)
+        assert any(k.endswith(":privileged") for k in seen_keys)
+
+        # 2. Sensitive/low-confidence case enters review queue -> OVERRIDE clears review flag,
+        # repeating action returns 409 Conflict, and citizen dispute resets pending state cleanly.
+        draft = client.post(
+            "/api/intake/draft",
+            headers={"X-Demo-Role": "citizen", "X-Demo-Actor": "citizen-rev-1"},
+            json={
+                "complaint_text": (
+                    "Confidential report: bribery demand at taluka office in Nanded."
+                ),
+            },
+        ).json()
+        sub = client.post(
+            "/api/grievances",
+            headers={"X-Demo-Role": "citizen", "X-Demo-Actor": "citizen-rev-1"},
+            json={"thread_id": draft["thread_id"], "citizen_confirmed": True},
+        ).json()
+        gid = sub["grievance_id"]
+
+        rq_items = client.get(
+            "/api/review-queue?status=PENDING", headers={"X-Demo-Role": "officer"}
+        ).json()
+        item = next(it for it in rq_items if it["grievance_id"] == gid)
+
+        ov_resp = client.post(
+            f"/api/review-queue/{item['id']}/action",
+            headers={"X-Demo-Role": "officer", "X-Demo-Actor": "officer-lead"},
+            json={
+                "action": "OVERRIDE",
+                "decision_summary": "Overridden to Vigilance after supervisor triage.",
+            },
+        )
+        assert ov_resp.status_code == 200
+        assert ov_resp.json()["review_status"] == "OVERRIDDEN"
+        assert ov_resp.json()["grievance_status"] == "OFFICER_OVERRIDDEN"
+
+        g_after_ov = client.get(
+            f"/api/grievances/{gid}", headers={"X-Demo-Role": "officer"}
+        ).json()
+        assert g_after_ov["human_review_required"] is False
+
+        # Re-acting on a non-PENDING review item returns 409 Conflict.
+        dup_act = client.post(
+            f"/api/review-queue/{item['id']}/action",
+            headers={"X-Demo-Role": "officer", "X-Demo-Actor": "officer-lead"},
+            json={"action": "APPROVE", "decision_summary": "Duplicate approval attempt."},
+        )
+        assert dup_act.status_code == 409
+
+        # Citizen disputes -> item returns to PENDING with HIGH priority and cleared stale metadata.
+        disp = client.patch(
+            f"/api/grievances/{gid}/status",
+            headers={"X-Demo-Role": "citizen", "X-Demo-Actor": "citizen-rev-1"},
+            json={
+                "status": "HUMAN_REVIEW_REQUIRED",
+                "disputed": True,
+                "note": "Need senior vigilance escalation.",
+            },
+        )
+        assert disp.status_code == 200
+        rq_reopened = client.get(
+            f"/api/review-queue/{item['id']}", headers={"X-Demo-Role": "officer"}
+        ).json()
+        assert rq_reopened["review_status"] == "PENDING"
+        assert rq_reopened["priority"] == "HIGH"
+        assert rq_reopened["decision_summary"] is None
+        assert rq_reopened["reviewed_by"] is None
+
+        # 3. Thread hijack guard: Citizen B cannot resume Citizen A's interrupted draft.
+        draft_a = client.post(
+            "/api/intake/draft",
+            headers={"X-Demo-Role": "citizen", "X-Demo-Actor": "citizen-owner-a"},
+            json={"complaint_text": "Pothole outside primary school in Loha."},
+        ).json()
+        hijack = client.post(
+            "/api/grievances",
+            headers={"X-Demo-Role": "citizen", "X-Demo-Actor": "citizen-attacker-b"},
+            json={"thread_id": draft_a["thread_id"], "citizen_confirmed": True},
+        )
+        assert hijack.status_code == 403
+
+        # 4. ML guardrail checks edited description & protected status masks metadata.
+        edited_sens = client.post(
+            "/api/grievances",
+            headers={"X-Demo-Role": "citizen", "X-Demo-Actor": "citizen-owner-a"},
+            json={
+                "thread_id": draft_a["thread_id"],
+                "description": (
+                    "Confidential report: clerk demanded bribe and threatened women safety."
+                ),
+                "citizen_confirmed": True,
+            },
+        )
+        assert edited_sens.status_code == 200
+        edited_json = edited_sens.json()
+        assert edited_json["sensitive"] is True
+        assert edited_json["work_order_created"] is False
+        assert edited_json["status"] == "HUMAN_REVIEW_REQUIRED"
+
+        other_status = client.get(
+            f"/api/intake/status/{edited_json['grievance_id']}",
+            headers={"X-Demo-Role": "citizen", "X-Demo-Actor": "citizen-other"},
+        ).json()
+        assert other_status["redacted_for_viewer"] is True
+        assert other_status["category_id"] is None
+        assert other_status["subcategory"] is None
+        assert other_status["department_id"] is None
+        assert other_status["department_assigned"] is None
+        assert other_status["work_order_created"] is False
     get_settings.cache_clear()
