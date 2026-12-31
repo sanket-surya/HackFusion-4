@@ -331,6 +331,7 @@ def render_email_template(
     name: str = "Citizen",
     department: str = "Assigned Department",
     status: str = "UPDATED",
+    details: dict[str, str] | None = None,
 ) -> tuple[str, str]:
     """Render safe localized (subject, body) without leaking sensitive complaint content."""
     effective_event = event_type.strip().upper()
@@ -352,6 +353,76 @@ def render_email_template(
     }
     subject = sanitize_header(subj_tpl.format(**ctx), max_len=240)
     body = body_tpl.format(**ctx)
+
+    # Append rich, non-PII summary metadata for non-sensitive grievance emails only.
+    if (
+        not is_sensitive
+        and effective_event
+        not in {"USER_REGISTERED", "ADMIN_OPERATIONAL_ALERT", "ADMIN_SYSTEM_FAILURE"}
+        and details
+    ):
+        labels = {
+            "en": (
+                "Grievance Summary",
+                {
+                    "category": "Category",
+                    "priority": "Priority",
+                    "sla_due": "SLA Target",
+                    "location": "Area / Taluka",
+                    "policy_decision": "Routing Decision",
+                    "submitted_on": "Submitted On",
+                },
+                "Track live status anytime in Sutra AI using your reference ID.",
+                "— Sutra AI Grievance Redressal Service (automated notification, do not reply)",
+            ),
+            "hi": (
+                "शिकायत सारांश",
+                {
+                    "category": "श्रेणी",
+                    "priority": "प्राथमिकता",
+                    "sla_due": "SLA समयसीमा",
+                    "location": "क्षेत्र / तालुका",
+                    "policy_decision": "रूटिंग निर्णय",
+                    "submitted_on": "दर्ज तिथि",
+                },
+                "अपनी संदर्भ आईडी से सूत्र AI में कभी भी लाइव स्थिति देखें।",
+                "— सूत्र AI शिकायत निवारण सेवा (स्वचालित सूचना, कृपया उत्तर न दें)",
+            ),
+            "mr": (
+                "तक्रार सारांश",
+                {
+                    "category": "प्रकार",
+                    "priority": "प्राधान्य",
+                    "sla_due": "SLA मुदत",
+                    "location": "भाग / तालुका",
+                    "policy_decision": "रूटिंग निर्णय",
+                    "submitted_on": "नोंदणी दिनांक",
+                },
+                "तुमच्या संदर्भ आयडीने सूत्र AI मध्ये केव्हाही थेट स्थिती पहा.",
+                "— सूत्र AI तक्रार निवारण सेवा (स्वयंचलित सूचना, कृपया उत्तर देऊ नका)",
+            ),
+        }
+        heading, field_labels, track_line, footer = labels.get(lang_key, labels["en"])
+        lines: list[str] = []
+        for key in (
+            "category",
+            "priority",
+            "sla_due",
+            "location",
+            "policy_decision",
+            "submitted_on",
+        ):
+            val = sanitize_header(details.get(key, ""), max_len=160)
+            if val:
+                lines.append(f"- {field_labels[key]}: {val}")
+        if lines:
+            body = f"{body}\n\n{heading}:\n" + "\n".join(lines) + f"\n\n{track_line}\n{footer}"
+    elif is_sensitive:
+        body = (
+            f"{body}\n\n"
+            "For privacy and safety, category, location, and description are withheld from email."
+        )
+
     return subject, body
 
 
@@ -533,6 +604,7 @@ def enqueue_email(
     name: str = "Citizen",
     department: str = "Assigned Department",
     status: str = "UPDATED",
+    details: dict[str, str] | None = None,
     session_factory: sessionmaker[Session] | None = None,
     settings: Settings | None = None,
     sync: bool = False,
@@ -578,6 +650,7 @@ def enqueue_email(
             name=name,
             department=department,
             status=status,
+            details=details,
         )
 
         if not allowed:
@@ -728,6 +801,32 @@ def notify_grievance_event(
         status_label = grv.status or "UPDATED"
         lang = grv.language or "en"
 
+        safe_details: dict[str, str] | None = None
+        if not is_sensitive:
+            cat_parts = [p for p in (grv.category_id, grv.subcategory) if p]
+            loc_parts = [p for p in (grv.locality, grv.taluka) if p]
+            sla_txt = ""
+            if grv.due_date is not None:
+                due_str = grv.due_date.strftime("%Y-%m-%d")
+                sla_txt = f"{due_str} ({grv.sla_days} days)" if grv.sla_days else due_str
+            elif grv.sla_days:
+                sla_txt = f"{grv.sla_days} days"
+            if grv.sla_risk:
+                sla_txt = f"{sla_txt} · {grv.sla_risk}".strip(" ·")
+            sub_str = (
+                grv.submission_date.strftime("%Y-%m-%d %H:%M UTC")
+                if grv.submission_date is not None
+                else ""
+            )
+            safe_details = {
+                "category": " — ".join(cat_parts),
+                "priority": grv.priority or "",
+                "sla_due": sla_txt,
+                "location": ", ".join(loc_parts),
+                "policy_decision": grv.policy_decision or "",
+                "submitted_on": sub_str,
+            }
+
         citizen = db.get(UserAccount, grv.citizen_id)
         officer_roles = ["officer", "admin"] if is_sensitive else ["officer", "officer_basic"]
         officers_stmt = select(UserAccount).where(
@@ -769,6 +868,7 @@ def notify_grievance_event(
             name=name,
             department=dept_label,
             status=status_label,
+            details=safe_details,
             session_factory=factory,
             settings=cfg,
             sync=sync,
@@ -791,6 +891,7 @@ def notify_grievance_event(
                 name=name,
                 department=dept_label,
                 status=status_label,
+                details=safe_details,
                 session_factory=factory,
                 settings=cfg,
                 sync=sync,
@@ -811,6 +912,7 @@ def notify_grievance_event(
                 name=name,
                 department=dept_label,
                 status=status_label,
+                details=safe_details,
                 session_factory=factory,
                 settings=cfg,
                 sync=sync,

@@ -18,12 +18,15 @@ import { useAuth } from './auth'
 
 function matchVoiceCommand(text, isOfficer) {
   const s = text.toLowerCase().trim()
+  const wordCount = s.split(/\s+/).filter(Boolean).length
 
-  if (/\b(marathi|मराठी)\b/.test(s)) return { type: 'lang', lang: 'mr', reply: 'Language switched to Marathi (मराठी).' }
-  if (/\b(hindi|हिंदी|हिन्दी)\b/.test(s)) return { type: 'lang', lang: 'hi', reply: 'Language switched to Hindi (हिन्दी).' }
-  if (/\b(english|इंग्रजी|अंग्रेज़ी)\b/.test(s)) return { type: 'lang', lang: 'en', reply: 'Language switched to English.' }
+  if (/\b(marathi|मराठी)\b/.test(s) && wordCount <= 5) return { type: 'lang', lang: 'mr', reply: 'Language switched to Marathi (मराठी).' }
+  if (/\b(hindi|हिंदी|हिन्दी)\b/.test(s) && wordCount <= 5) return { type: 'lang', lang: 'hi', reply: 'Language switched to Hindi (हिन्दी).' }
+  if (/\b(english|इंग्रजी|अंग्रेज़ी)\b/.test(s) && wordCount <= 5) return { type: 'lang', lang: 'en', reply: 'Language switched to English.' }
 
-  if (/(file|new|start|submit|register|add)\s+(a\s+)?(complaint|grievance|issue)|report\s+(an?\s+)?issue|तक्रार\s*नोंद|शिकायत\s*दर्ज/.test(s)) {
+  // Only treat short explicit phrases as navigation commands so actual complaint
+  // descriptions go to the AI assistant for triage and prefill.
+  if (wordCount <= 6 && /^(open\s+|go\s+to\s+|please\s+)?(file|new|start|submit|register|add)\s+(a\s+)?(complaint|grievance|issue)$|^(report\s+an?\s+issue|तक्रार\s*नोंदवा|शिकायत\s*दर्ज\s*करें)$/.test(s)) {
     return { type: 'nav', to: '/complaints/new', reply: 'Opening complaint form…' }
   }
   if (/(track|status|check)\s+(my\s+)?(complaint|grievance|case)|मागोवा|स्थिति\s*देख/.test(s)) {
@@ -80,6 +83,7 @@ function speakText(text, lang) {
 
 export function ChatWidget() {
   const { t, i18n } = useTranslation()
+  const langCode = (i18n.language || 'en').slice(0, 2)
   const { isOfficer } = useAuth()
   const navigate = useNavigate()
   const detailMatch = useMatch('/complaints/:id')
@@ -97,6 +101,10 @@ export function ChatWidget() {
   const [suggestions, setSuggestions] = useState([])
   const endRef = useRef(null)
   const recRef = useRef(null)
+
+  useEffect(() => {
+    setSuggestions([])
+  }, [langCode])
 
   useEffect(() => {
     if (open) endRef.current?.scrollIntoView({ behavior: 'smooth' })
@@ -133,7 +141,7 @@ export function ChatWidget() {
           at: new Date().toISOString(),
         },
       ])
-      if (speakEnabled) speakText(cmd.reply, i18n.language || 'en')
+      if (speakEnabled) speakText(cmd.reply, cmd.lang || langCode)
       return
     }
 
@@ -142,7 +150,7 @@ export function ChatWidget() {
     try {
       const res = await aiApi.chat({
         message: clean,
-        language: i18n.language || 'en',
+        language: langCode,
         grievance_id: grievanceId,
         history,
       })
@@ -153,6 +161,7 @@ export function ChatWidget() {
           content: res.reply,
           mode: res.mode,
           citations: res.citations || [],
+          suggestedAction: res.suggested_action || null,
           redacted: Boolean(res.redacted),
           promptInjection: Boolean(res.prompt_injection_detected),
           disclaimer: res.disclaimer,
@@ -257,6 +266,23 @@ export function ChatWidget() {
                   </div>
                 )}
                 <p>{m.content}</p>
+                {m.suggestedAction?.type === 'prefill_complaint' && (
+                  <div className="chat-citations">
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      style={{ marginTop: 6, padding: '6px 12px', fontSize: 13 }}
+                      onClick={() => {
+                        setOpen(false)
+                        navigate(m.suggestedAction.to || '/complaints/new', {
+                          state: { prefill: m.suggestedAction.prefill || {} },
+                        })
+                      }}
+                    >
+                      {m.suggestedAction.label || 'File this complaint'} →
+                    </button>
+                  </div>
+                )}
                 {m.citations?.length > 0 && (
                   <div className="chat-citations">
                     {m.citations.map((c, j) => (
@@ -280,9 +306,12 @@ export function ChatWidget() {
 
             {error && <p className="error chat-error" role="alert">{error}</p>}
 
-            {!busy && suggestions.length > 0 && (
+            {!busy && messages.length > 0 && (
               <div className="chat-chips">
-                {suggestions.slice(0, 3).map(s => (
+                {(suggestions.length > 0
+                  ? suggestions
+                  : [t('chatPrompt1'), t('chatPrompt2'), t('chatPrompt3')]
+                ).slice(0, 3).map(s => (
                   <button key={s} type="button" onClick={() => send(s)}>{s}</button>
                 ))}
               </div>

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import {
   ArrowRight, ArrowLeft, FileText, Mic, Square, MapPin, ClipboardCheck,
@@ -272,10 +272,26 @@ export function ComplaintForm() {
   const { t, i18n } = useTranslation()
   const { drafts, setDrafts, setQueue, online, setNotice } = useStore()
   const navigate = useNavigate()
+  const routerLocation = useLocation()
   const [params] = useSearchParams()
   const draftId = params.get('draft')
 
-  const [form, setForm] = useState(() => drafts.find(d => d.id === draftId)?.form || blankForm())
+  const [form, setForm] = useState(() => {
+    const saved = drafts.find(d => d.id === draftId)?.form
+    if (saved) return saved
+    const prefill = routerLocation.state?.prefill
+    if (prefill && typeof prefill === 'object') {
+      return {
+        ...blankForm(),
+        description: prefill.description || '',
+        location: prefill.location || '',
+        taluka: prefill.taluka || '',
+        locality: prefill.locality || '',
+        category_id: prefill.category_id || '',
+      }
+    }
+    return blankForm()
+  })
   const [stage, setStage] = useState('edit')
   const [voice, setVoice] = useState(params.get('voice') === '1')
   const [busy, setBusy] = useState(false)
@@ -447,11 +463,16 @@ export function ComplaintForm() {
     e.preventDefault()
     if (!form.summary.trim()) { setError(t('required')); return }
 
+    const combinedSummary =
+      form.details.trim() && !form.summary.includes(form.details.trim())
+        ? `${form.summary.trim()}\n${form.details.trim()}`
+        : form.summary.trim()
+
     const payload = {
       thread_id: aiDraft?.thread_id || undefined,
       original_text: (aiDraft?.original_text || form.description).trim(),
       language: i18n.language || 'en',
-      description: form.summary.trim(),
+      description: combinedSummary,
       category_id: form.category_id || undefined,
       subcategory: categories.find(c => c.category_id === form.category_id)?.subcategory || undefined,
       location: [form.location.trim(), form.landmark.trim()].filter(Boolean).join(', ') || undefined,
@@ -655,7 +676,27 @@ export function ComplaintForm() {
             </div>
           )}
 
-          <div className="detail-line"><strong>{t('location')}</strong><span>{[form.location, form.locality, form.taluka].filter(Boolean).join(', ') || '—'}</span></div>
+          <div className="two-col">
+            <Field label={t('location')}>
+              <input value={form.location} onChange={e => update('location', e.target.value)} placeholder={t('locHint')} />
+            </Field>
+            <Field label={t('landmarkField')}>
+              <input value={form.landmark} onChange={e => update('landmark', e.target.value)} placeholder={t('landmarkHint')} />
+            </Field>
+          </div>
+
+          <div className="two-col">
+            <Field label={t('taluka')}>
+              <input value={form.taluka} onChange={e => update('taluka', e.target.value)} />
+            </Field>
+            <Field label={t('locality')}>
+              <input value={form.locality} onChange={e => update('locality', e.target.value)} />
+            </Field>
+          </div>
+
+          <Field label={t('details')}>
+            <textarea rows="3" value={form.details} onChange={e => update('details', e.target.value)} placeholder={t('detailsHint')} />
+          </Field>
 
           <div className="button-row">
             <Button type="submit" disabled={busy}>

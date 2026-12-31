@@ -34,45 +34,70 @@ _SENSITIVE_SPAN_KEYS = (
 )
 
 
-def _is_grievance_protected(db: Session, grievance_id: str) -> tuple[bool, str | None]:
-    if not grievance_id:
-        return False, None
-    row = db.get(Grievance, grievance_id)
-    if row is not None:
-        return bool(row.sensitive or row.identity_hiding), row.citizen_id
-    # Aggregate across all matching GraphCheckpoint rows so same-timestamp writes cannot
-    # accidentally return an earlier pre-classification checkpoint (sensitive=False).
-    ckpts = db.scalars(
-        select(GraphCheckpoint).order_by(
-            GraphCheckpoint.updated_at.desc(),
-            GraphCheckpoint.checkpoint_id.desc(),
+def _build_protection_map(
+    db: Session, grievance_ids: set[str]
+) -> dict[str, tuple[bool, str | None]]:
+    """Batch-resolve protection flags in 1 grievance query + at most 1 checkpoint scan."""
+    clean_ids = {gid for gid in grievance_ids if gid}
+    if not clean_ids:
+        return {}
+    result: dict[str, tuple[bool, str | None]] = {}
+    for row in db.scalars(
+        select(Grievance).where(Grievance.grievance_id.in_(clean_ids))
+    ).all():
+        result[row.grievance_id] = (
+            bool(row.sensitive or row.identity_hiding),
+            row.citizen_id,
         )
-    )
-    found_any = False
-    is_prot = False
-    cit_id: str | None = None
-    for ckpt in ckpts:
-        state = ckpt.state_json or {}
-        if state.get("grievance_id") == grievance_id:
-            found_any = True
+
+    missing_ids = clean_ids - set(result.keys())
+    if missing_ids:
+        ckpt_state: dict[str, list[object]] = {}
+        # Single pass over checkpoints across all missing IDs (avoids O(N*M) full scans).
+        ckpts = db.scalars(
+            select(GraphCheckpoint).order_by(
+                GraphCheckpoint.updated_at.desc(),
+                GraphCheckpoint.checkpoint_id.desc(),
+            )
+        )
+        for ckpt in ckpts:
+            state = ckpt.state_json or {}
+            gid = state.get("grievance_id")
+            if gid not in missing_ids:
+                continue
+            entry = ckpt_state.setdefault(str(gid), [False, None])
             if (
                 state.get("sensitive")
                 or state.get("identity_hiding")
                 or state.get("ml_sensitive_flagged")
             ):
-                is_prot = True
-            if cit_id is None and state.get("citizen_id"):
-                cit_id = str(state["citizen_id"])
-    if found_any:
-        return is_prot, cit_id
-    return False, None
+                entry[0] = True
+            if entry[1] is None and state.get("citizen_id"):
+                entry[1] = str(state["citizen_id"])
+        for gid, (is_prot, cit_id) in ckpt_state.items():
+            result[gid] = (bool(is_prot), cit_id if isinstance(cit_id, str) else None)
+
+    return result
+
+
+def _is_grievance_protected(db: Session, grievance_id: str) -> tuple[bool, str | None]:
+    if not grievance_id:
+        return False, None
+    return _build_protection_map(db, {grievance_id}).get(grievance_id, (False, None))
 
 
 def _sanitize_trace_for_viewer(
-    record: dict[str, Any], *, actor: ActorContext, db: Session
+    record: dict[str, Any],
+    *,
+    actor: ActorContext,
+    db: Session,
+    protection_map: dict[str, tuple[bool, str | None]] | None = None,
 ) -> dict[str, Any]:
     grievance_id = str(record.get("grievance_id") or "")
-    is_protected, citizen_id = _is_grievance_protected(db, grievance_id)
+    if protection_map is not None:
+        is_protected, citizen_id = protection_map.get(grievance_id, (False, None))
+    else:
+        is_protected, citizen_id = _is_grievance_protected(db, grievance_id)
     if not is_protected or can_view_sensitive(actor, citizen_id=citizen_id, allow_basic=False):
         return record
     sanitized_spans: list[dict[str, Any]] = []
@@ -92,7 +117,12 @@ def get_recent_traces(
 ) -> list[dict[str, object]]:
     """Return recent observability trace records (sanitized for non-officer viewers)."""
     records = list_traces(settings=get_settings(), limit=limit)
-    return [_sanitize_trace_for_viewer(r, actor=actor, db=db) for r in records]
+    grievance_ids = {str(r.get("grievance_id") or "") for r in records if r.get("grievance_id")}
+    protection_map = _build_protection_map(db, grievance_ids)
+    return [
+        _sanitize_trace_for_viewer(r, actor=actor, db=db, protection_map=protection_map)
+        for r in records
+    ]
 
 
 @router.get("/{trace_or_grievance_id}", response_model=TraceRecordOut)

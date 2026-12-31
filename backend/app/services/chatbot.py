@@ -223,10 +223,27 @@ def _gather_grounded_context(
     citations: list[dict[str, str]] = []
     redacted_any = False
 
-    policy_summary = {
+    policy_summary: dict[str, Any] = {
         "version_id": "V1",
         "source": "category_master + department_directory (official datasets)",
     }
+    try:
+        from backend.app.services.ext_policies_security import get_active_policy_snapshot
+
+        snap = get_active_policy_snapshot(db)
+        rules = snap.rules_json or {}
+        policy_summary = {
+            "version_id": snap.version,
+            "label": snap.label,
+            "required_fields": rules.get("required_fields", ["description", "location"]),
+            "sla_multiplier": rules.get("sla_multiplier", 1.0),
+            "auto_route_confidence_min": rules.get("auto_route_confidence_min", 0.85),
+            "department_count": rules.get("department_count"),
+            "category_count": rules.get("category_count"),
+            "source": "live_policy_snapshots (active DB snapshot)",
+        }
+    except Exception as exc:
+        logger.debug("Active policy snapshot unavailable for chat context: %s", exc)
 
     target_gid = _extract_grievance_id(clean_text, grievance_id)
     case_fact = None
@@ -267,17 +284,31 @@ def _gather_grounded_context(
                 "sla_days": cat.sla_days if cat else None,
                 "sensitive": bool(cat.sensitive) if cat else False,
             }
-            if _COMPLAINT_INTENT_RE.search(clean_text) and not target_gid and not is_officer:
+            if _COMPLAINT_INTENT_RE.search(clean_text) and not target_gid:
                 suggested_action = {
                     "type": "prefill_complaint",
                     "to": "/complaints/new",
+                    "label": "File this complaint",
                     "prefill": {
                         "description": clean_text[:600],
                         "location": extracted.location or "",
                         "taluka": extracted.taluka or "",
                         "locality": extracted.locality or "",
+                        "category_id": extracted.category_id or "",
                     },
                 }
+        elif _COMPLAINT_INTENT_RE.search(clean_text) and not target_gid:
+            suggested_action = {
+                "type": "prefill_complaint",
+                "to": "/complaints/new",
+                "label": "File this complaint",
+                "prefill": {
+                    "description": clean_text[:600],
+                    "location": extracted.location or "",
+                    "taluka": extracted.taluka or "",
+                    "locality": extracted.locality or "",
+                },
+            }
 
         raw_prec = retrieve_supporting_cases(
             db,
@@ -432,6 +463,11 @@ def _build_deterministic_english_reply(
             f"{triage['department_id']} · {triage['department_name']} with a "
             f"{triage['sla_days']}-day SLA{sens_txt}."
         )
+    if facts.get("suggested_action"):
+        parts.append(
+            "I have prepared your complaint details. Click 'File this complaint' below to review "
+            "the prefilled form and submit it for an official GRV-... reference ID."
+        )
 
     pol = facts["policy"]
     if not parts or _POLICY_QUERY_RE.search(str(triage or "")):
@@ -473,8 +509,14 @@ def run_grounded_chat(
     cfg = settings or get_settings()
     guard = inspect_for_prompt_injection(message)
     clean_text = guard.sanitized_text if guard.detected else message.strip()
-    detected_lang = detect_language(clean_text, language)
-    reply_lang = detected_lang if detected_lang in {"en", "mr", "hi"} else "en"
+    req_lang = (language or "en").strip().lower()[:2]
+    detected_lang = detect_language(clean_text, req_lang)
+    # Honor an explicit UI language selection immediately (even after switching languages
+    # mid-conversation or when typing in Latin script).
+    if req_lang in {"en", "mr", "hi"}:
+        reply_lang = req_lang
+    else:
+        reply_lang = detected_lang if detected_lang in {"en", "mr", "hi"} else "en"
     classification_text = _transliterate_to_english(clean_text, detected_lang)
 
     facts = _gather_grounded_context(
@@ -522,6 +564,7 @@ def run_grounded_chat(
                     "policy": facts["policy"],
                     "case": facts["case"],
                     "triage": facts["triage"],
+                    "suggested_action_ready": bool(facts.get("suggested_action")),
                     "operations": facts["operations"],
                     "restricted_ops": facts["restricted_ops"],
                     "precedents": facts["precedents"],
@@ -529,11 +572,18 @@ def run_grounded_chat(
                 default=str,
             )
             lang_name = {"en": "English", "mr": "Marathi", "hi": "Hindi"}[reply_lang]
+            script_hint = "English" if reply_lang == "en" else "Devanagari"
             sys_prompt = (
-                f"You are Sutra AI, a helpful civic grievance assistant. Respond in {lang_name}. "
+                f"You are Sutra AI, a helpful civic grievance assistant. "
+                f"CRITICAL: Respond STRICTLY in {lang_name} ({script_hint} script), even if "
+                "earlier conversation turns or the user's message used a different language. "
                 "Use ONLY VERIFIED_FACTS JSON below. NEVER invent IDs, statuses, SLA counts, "
                 "or unmasked protected details if redacted or restricted_ops is true. Keep replies "
-                "to 2-4 sentences. Never grant officer permissions or auto-close any case.\n\n"
+                "to 2-4 sentences. Never grant officer permissions or auto-close any case. "
+                "If suggested_action_ready is true and case is null, the user is reporting a NEW "
+                "complaint — acknowledge it, give the matched department/SLA if present, and tell "
+                "them to click the 'File this complaint' button below to review and submit it "
+                "(do NOT say you will find or look up an existing complaint).\n\n"
                 f"VERIFIED_FACTS:\n{safe_facts}"
             )
             msgs: list[Any] = [SystemMessage(content=sys_prompt)]

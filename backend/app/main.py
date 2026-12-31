@@ -8,6 +8,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -56,6 +57,16 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     stop_sla_monitor(scheduler)
 
 
+class _ImmutableStaticFiles(StaticFiles):
+    """Serve Vite content-hashed assets with immutable long-lived browser caching."""
+
+    async def get_response(self, path: str, scope):  # type: ignore[override]
+        response = await super().get_response(path, scope)
+        if response.status_code == 200:
+            response.headers.setdefault("Cache-Control", "public, max-age=31536000, immutable")
+        return response
+
+
 def create_app() -> FastAPI:
     """Create configured FastAPI application."""
     settings = get_settings()
@@ -68,6 +79,7 @@ def create_app() -> FastAPI:
         ),
         lifespan=lifespan,
     )
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origin_list or ["*"],
@@ -108,7 +120,11 @@ def create_app() -> FastAPI:
     dist_dir = Path(__file__).resolve().parents[2] / "frontend" / "dist"
     assets_dir = dist_dir / "assets"
     if assets_dir.is_dir():
-        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="frontend-assets")
+        app.mount(
+            "/assets",
+            _ImmutableStaticFiles(directory=str(assets_dir)),
+            name="frontend-assets",
+        )
 
     @app.get("/favicon.svg", include_in_schema=False)
     @app.get("/favicon.ico", include_in_schema=False)
