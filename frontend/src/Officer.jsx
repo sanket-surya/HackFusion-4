@@ -14,7 +14,7 @@ import {
 import { useStore } from './store'
 import { useAuth } from './auth'
 import { ChatWidget } from './ChatWidget'
-import { AreaMap } from './Illustrations'
+import { HotspotMap } from './HotspotMap'
 import {
   aiApi, authApi, catalogApi, emailNotifApi, extensionsApi, grievancesApi, opsApi, reviewApi, workOrdersApi,
 } from './services/api'
@@ -986,31 +986,53 @@ export function Hotspots() {
   const [hotspots, setHotspots] = useState([])
   const [incidents, setIncidents] = useState([])
   const [recurring, setRecurring] = useState(null)
-  const [area, setArea] = useState(0)
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const [area, setArea] = useState(-1)
 
   useEffect(() => {
-    opsApi.hotspots(20).then(setHotspots).catch(() => {})
-    opsApi.incidents().then(setIncidents).catch(() => {})
-    extensionsApi.recurringAnalytics().then(setRecurring).catch(() => {})
+    setLoading(true)
+    setError('')
+    Promise.all([
+      opsApi.hotspots(20),
+      opsApi.incidents().catch(() => []),
+      extensionsApi.recurringAnalytics().catch(() => null),
+    ])
+      .then(([h, inc, rec]) => {
+        setHotspots(Array.isArray(h) ? h : [])
+        setIncidents(Array.isArray(inc) ? inc : [])
+        setRecurring(rec)
+      })
+      .catch(err => setError(err?.detail || 'Failed to load hotspot analytics.'))
+      .finally(() => setLoading(false))
   }, [])
-
-  const topFour = hotspots.slice(0, 4)
-  const labels = topFour.length ? topFour.map(h => h.locality || h.taluka) : [t('areaNorth'), t('areaEast'), t('areaSouth'), t('areaWest')]
-  const counts = topFour.length ? topFour.map(h => h.total_cases) : [0, 0, 0, 0]
 
   return (
     <>
       <PageTitle eyebrow={t('intelligence')} title={t('hotspots')} />
+      {error && <div className="form-message" role="alert">{error}</div>}
       <div className="two-col">
         <section className="panel stack">
-          <h2>{t('map')}</h2>
-          <AreaMap selected={area} onSelect={setArea} counts={counts} labels={labels} />
-          {hotspots.slice(0, 10).map((h, i) => (
-            <div className="detail-line" key={`${h.taluka}-${h.locality}-${h.category_id}-${i}`}>
+          <h2>{t('map')} · Nanded District</h2>
+          <HotspotMap
+            hotspots={hotspots}
+            recurringAreas={recurring?.by_area || []}
+            selectedIndex={area}
+            onSelect={setArea}
+          />
+          {loading ? (
+            <p><Loader2 size={15} className="spin inline-icon" /> Loading hotspots…</p>
+          ) : hotspots.length ? hotspots.slice(0, 10).map((h, i) => (
+            <div
+              className="detail-line"
+              key={`${h.taluka}-${h.locality}-${h.category_id}-${i}`}
+              style={{ cursor: 'pointer', background: area === i ? '#f2eaf5' : undefined, borderRadius: 6, padding: '6px 8px' }}
+              onClick={() => setArea(i)}
+            >
               <span><strong>{h.locality}, {h.taluka}</strong> · {h.category_id}</span>
               <span>{h.total_cases} total / {h.overdue_cases} overdue <Badge value={h.hotspot_risk} /></span>
             </div>
-          ))}
+          )) : <Empty />}
         </section>
         <section className="panel stack">
           <h2>{t('incident')}</h2>
@@ -1020,13 +1042,19 @@ export function Hotspots() {
               <small>{inc.category_id || '—'} · {inc.locality || ''}, {inc.taluka || ''}</small>
               <div className="button-row">{inc.linked_grievance_ids.map(gid => <CaseLink key={gid} c={gid} />)}</div>
             </div>
-          )) : <Empty />}
+          )) : <Empty text="No duplicate incident clusters linked yet. Submit a repeated complaint to create an INC cluster." />}
         </section>
       </div>
       {recurring && (
         <section className="panel stack" style={{ marginTop: 16 }}>
           <h2>Recurring Root-Cause Analytics ({recurring.total_analyzed_public_records} public records · {recurring.duplicate_link_count} duplicate links)</h2>
-          <div className="two-col">
+          <div className="three-col" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 16 }}>
+            <div className="stack-sm">
+              <h3>Top areas</h3>
+              {recurring.by_area?.slice(0, 6).map(a => (
+                <div className="detail-line" key={a.area}><span>{a.area}</span><strong>{a.count}</strong></div>
+              ))}
+            </div>
             <div className="stack-sm">
               <h3>By department</h3>
               {recurring.by_department?.slice(0, 6).map(d => (

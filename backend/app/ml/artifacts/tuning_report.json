@@ -1,0 +1,539 @@
+{
+  "run_at": "2026-12-31T03:42:11.215128+00:00",
+  "environment": {
+    "python": "3.12.7",
+    "sklearn": "1.9.1",
+    "joblib": "1.6.0",
+    "runtime_seconds": 29.0,
+    "peak_python_memory_mb": 29.0,
+    "device": "CPU (lightweight sklearn, zero GPU/VRAM pressure)"
+  },
+  "sensitive_case_tuning": {
+    "split_sizes": {
+      "train_rows": 394,
+      "train_pos": 62,
+      "train_templates": 36,
+      "val_rows": 150,
+      "val_pos": 26,
+      "val_templates": 12,
+      "test_rows": 146,
+      "test_pos": 25,
+      "test_templates": 13
+    },
+    "baseline_v1_0_0_artifact": {
+      "size_kb": 233.04,
+      "threshold": 0.45,
+      "note": "Baseline v1.0.0 was originally fit on all 690 dedup rows, so test_metrics below are in-sample optimistic; compare against CV and multilingual stress probes.",
+      "test_metrics_in_sample": {
+        "threshold": 0.45,
+        "accuracy": 1.0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "f2": 1.0,
+        "pr_auc": 1.0,
+        "roc_auc": 1.0,
+        "brier_score": 0.0,
+        "confusion_matrix": {
+          "tn": 121,
+          "fp": 0,
+          "fn": 0,
+          "tp": 25
+        }
+      },
+      "multilingual_stress_probes": {
+        "total": 20,
+        "correct": 19,
+        "accuracy": 0.95,
+        "false_negatives": 0,
+        "false_positives": 1,
+        "latency_p50_ms": 7.716,
+        "latency_p95_ms": 14.956,
+        "failed_probes": [
+          {
+            "tag": "hi_routine_water",
+            "expected": 0,
+            "predicted": 1,
+            "prob": 0.5,
+            "ok": false
+          }
+        ]
+      }
+    },
+    "grid_search_results": {
+      "complement_nb": {
+        "fit_seconds": 9.99,
+        "best_cv_f2_train": 0.8036,
+        "best_params": {
+          "clf__alpha": "1.0",
+          "clf__norm": "True",
+          "features__char__ngram_range": "(3, 6)",
+          "features__word__ngram_range": "(1, 1)",
+          "features__word__sublinear_tf": "True"
+        },
+        "val_metrics": {
+          "threshold": 0.5,
+          "accuracy": 1.0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "f2": 1.0,
+          "pr_auc": 1.0,
+          "roc_auc": 1.0,
+          "brier_score": 0.2499,
+          "confusion_matrix": {
+            "tn": 124,
+            "fp": 0,
+            "fn": 0,
+            "tp": 26
+          }
+        },
+        "test_metrics": {
+          "threshold": 0.5,
+          "accuracy": 0.8767,
+          "precision": 0.6522,
+          "recall": 0.6,
+          "f1": 0.625,
+          "f2": 0.6098,
+          "pr_auc": 0.903,
+          "roc_auc": 0.9736,
+          "brier_score": 0.2499,
+          "confusion_matrix": {
+            "tn": 113,
+            "fp": 8,
+            "fn": 10,
+            "tp": 15
+          }
+        },
+        "multilingual_stress_probes": {
+          "total": 20,
+          "correct": 17,
+          "accuracy": 0.85,
+          "false_negatives": 0,
+          "false_positives": 3,
+          "latency_p50_ms": 7.143,
+          "latency_p95_ms": 14.014,
+          "failed_probes": [
+            {
+              "tag": "hi_routine_water",
+              "expected": 0,
+              "predicted": 1,
+              "prob": 0.5,
+              "ok": false
+            },
+            {
+              "tag": "mr_routine_road",
+              "expected": 0,
+              "predicted": 1,
+              "prob": 0.5,
+              "ok": false
+            },
+            {
+              "tag": "mr_negation_women",
+              "expected": 0,
+              "predicted": 1,
+              "prob": 0.5001,
+              "ok": false
+            }
+          ]
+        }
+      },
+      "logreg_balanced": {
+        "fit_seconds": 1.52,
+        "best_cv_f2_train": 0.8328,
+        "best_params": {
+          "clf__C": "0.5",
+          "clf__class_weight": "balanced",
+          "features__char__ngram_range": "(3, 5)",
+          "features__word__ngram_range": "(1, 1)",
+          "features__word__sublinear_tf": "True"
+        },
+        "val_metrics": {
+          "threshold": 0.4,
+          "accuracy": 1.0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "f2": 1.0,
+          "pr_auc": 1.0,
+          "roc_auc": 1.0,
+          "brier_score": 0.0385,
+          "confusion_matrix": {
+            "tn": 124,
+            "fp": 0,
+            "fn": 0,
+            "tp": 26
+          }
+        },
+        "test_metrics": {
+          "threshold": 0.4,
+          "accuracy": 0.9315,
+          "precision": 1.0,
+          "recall": 0.6,
+          "f1": 0.75,
+          "f2": 0.6522,
+          "pr_auc": 0.8174,
+          "roc_auc": 0.9306,
+          "brier_score": 0.0635,
+          "confusion_matrix": {
+            "tn": 121,
+            "fp": 0,
+            "fn": 10,
+            "tp": 15
+          }
+        },
+        "multilingual_stress_probes": {
+          "total": 20,
+          "correct": 17,
+          "accuracy": 0.85,
+          "false_negatives": 3,
+          "false_positives": 0,
+          "latency_p50_ms": 6.522,
+          "latency_p95_ms": 8.449,
+          "failed_probes": [
+            {
+              "tag": "en_sens_harassment",
+              "expected": 1,
+              "predicted": 0,
+              "prob": 0.1381,
+              "ok": false
+            },
+            {
+              "tag": "en_sens_threat",
+              "expected": 1,
+              "predicted": 0,
+              "prob": 0.2552,
+              "ok": false
+            },
+            {
+              "tag": "mr_sens_wire",
+              "expected": 1,
+              "predicted": 0,
+              "prob": 0.2837,
+              "ok": false
+            }
+          ]
+        }
+      },
+      "calibrated_linearsvc": {
+        "fit_seconds": 0.8,
+        "best_cv_f2_train": 0.6875,
+        "best_params": {
+          "clf__estimator__C": "0.25",
+          "features__char__ngram_range": "(3, 5)",
+          "features__word__ngram_range": "(1, 2)"
+        },
+        "val_metrics": {
+          "threshold": 0.2,
+          "accuracy": 1.0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "f2": 1.0,
+          "pr_auc": 1.0,
+          "roc_auc": 1.0,
+          "brier_score": 0.0535,
+          "confusion_matrix": {
+            "tn": 124,
+            "fp": 0,
+            "fn": 0,
+            "tp": 26
+          }
+        },
+        "test_metrics": {
+          "threshold": 0.2,
+          "accuracy": 0.9315,
+          "precision": 1.0,
+          "recall": 0.6,
+          "f1": 0.75,
+          "f2": 0.6522,
+          "pr_auc": 0.7515,
+          "roc_auc": 0.8645,
+          "brier_score": 0.0696,
+          "confusion_matrix": {
+            "tn": 121,
+            "fp": 0,
+            "fn": 10,
+            "tp": 15
+          }
+        },
+        "multilingual_stress_probes": {
+          "total": 20,
+          "correct": 17,
+          "accuracy": 0.85,
+          "false_negatives": 3,
+          "false_positives": 0,
+          "latency_p50_ms": 16.112,
+          "latency_p95_ms": 20.829,
+          "failed_probes": [
+            {
+              "tag": "en_sens_harassment",
+              "expected": 1,
+              "predicted": 0,
+              "prob": 0.024,
+              "ok": false
+            },
+            {
+              "tag": "en_sens_threat",
+              "expected": 1,
+              "predicted": 0,
+              "prob": 0.0736,
+              "ok": false
+            },
+            {
+              "tag": "mr_sens_wire",
+              "expected": 1,
+              "predicted": 0,
+              "prob": 0.1421,
+              "ok": false
+            }
+          ]
+        }
+      }
+    },
+    "selected_candidate": {
+      "model_name": "logreg_balanced",
+      "artifact_path": "backend\\app\\ml\\artifacts\\sensitive_classifier_candidate_v1.1.0.joblib",
+      "size_kb": 68.27,
+      "threshold": 0.4,
+      "best_params": {
+        "clf__C": "0.5",
+        "clf__class_weight": "balanced",
+        "features__char__ngram_range": "(3, 5)",
+        "features__word__ngram_range": "(1, 1)",
+        "features__word__sublinear_tf": "True"
+      },
+      "promoted_to_prod": false,
+      "promotion_reason": "Kept v1.0.0 in production (rollback-safe): candidate did not strictly beat v1.0.0 on multilingual probes & FN without losing recall."
+    }
+  },
+  "promoted_backup": null,
+  "category_classification_tuning": {
+    "split_sizes": {
+      "train_rows": 394,
+      "val_rows": 150,
+      "test_rows": 146,
+      "total_categories": 30
+    },
+    "grid_search_results": {
+      "complement_nb": {
+        "fit_seconds": 1.21,
+        "best_cv_macro_f1_train": 0.2743,
+        "best_params": {
+          "clf__alpha": "0.05",
+          "clf__norm": "True",
+          "features__char__ngram_range": "(3, 5)",
+          "features__word__ngram_range": "(1, 2)"
+        },
+        "val_metrics": {
+          "top1_accuracy": 0.1533,
+          "top3_accuracy": 0.3733,
+          "dynamic_dept_accuracy": 0.24,
+          "macro_f1": 0.1111,
+          "weighted_f1": 0.1533,
+          "latency_ms_per_sample": 0.955
+        },
+        "test_metrics": {
+          "top1_accuracy": 0.5616,
+          "top3_accuracy": 0.6438,
+          "dynamic_dept_accuracy": 0.6233,
+          "macro_f1": 0.4118,
+          "weighted_f1": 0.5616,
+          "latency_ms_per_sample": 1.021
+        }
+      },
+      "multinomial_nb": {
+        "fit_seconds": 0.81,
+        "best_cv_macro_f1_train": 0.2721,
+        "best_params": {
+          "clf__alpha": "0.05",
+          "features__char__ngram_range": "(3, 5)",
+          "features__word__ngram_range": "(1, 2)"
+        },
+        "val_metrics": {
+          "top1_accuracy": 0.1533,
+          "top3_accuracy": 0.3733,
+          "dynamic_dept_accuracy": 0.24,
+          "macro_f1": 0.1111,
+          "weighted_f1": 0.1533,
+          "latency_ms_per_sample": 0.814
+        },
+        "test_metrics": {
+          "top1_accuracy": 0.5753,
+          "top3_accuracy": 0.6438,
+          "dynamic_dept_accuracy": 0.637,
+          "macro_f1": 0.4281,
+          "weighted_f1": 0.5278,
+          "latency_ms_per_sample": 0.901
+        }
+      },
+      "logreg_balanced": {
+        "fit_seconds": 0.83,
+        "best_cv_macro_f1_train": 0.2715,
+        "best_params": {
+          "clf__C": "1.0",
+          "features__char__ngram_range": "(3, 5)",
+          "features__word__ngram_range": "(1, 2)"
+        },
+        "val_metrics": {
+          "top1_accuracy": 0.1533,
+          "top3_accuracy": 0.3733,
+          "dynamic_dept_accuracy": 0.24,
+          "macro_f1": 0.1111,
+          "weighted_f1": 0.1533,
+          "latency_ms_per_sample": 0.724
+        },
+        "test_metrics": {
+          "top1_accuracy": 0.5753,
+          "top3_accuracy": 0.6438,
+          "dynamic_dept_accuracy": 0.637,
+          "macro_f1": 0.4232,
+          "weighted_f1": 0.5217,
+          "latency_ms_per_sample": 0.924
+        }
+      }
+    },
+    "saved_advisory_artifact": {
+      "model_name": "complement_nb",
+      "path": "backend\\app\\ml\\artifacts\\category_classifier_v1.0.0.joblib",
+      "size_kb": 1233.57,
+      "decision": "Saved as versioned offline/advisory artifact only. Live Groq Qwen + DB category_master stays primary because 61 English templates cannot reliably generalize to unseen categories/languages."
+    }
+  },
+  "duplicates_and_rag_tuning": {
+    "duplicate_weight_grid": [
+      {
+        "weights": {
+          "text": 0.6,
+          "location": 0.25,
+          "time": 0.15
+        },
+        "best_threshold": 0.55,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "tn": 50,
+        "fp": 0,
+        "fn": 0,
+        "tp": 50,
+        "curated_probe_scores": {
+          "en_paraphrase": 0.6757,
+          "mr_crosslingual": 0.486,
+          "hi_crosslingual": 0.6043
+        }
+      },
+      {
+        "weights": {
+          "text": 0.7,
+          "location": 0.2,
+          "time": 0.1
+        },
+        "best_threshold": 0.55,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "tn": 50,
+        "fp": 0,
+        "fn": 0,
+        "tp": 50,
+        "curated_probe_scores": {
+          "en_paraphrase": 0.6216,
+          "mr_crosslingual": 0.4004,
+          "hi_crosslingual": 0.5383
+        }
+      },
+      {
+        "weights": {
+          "text": 0.75,
+          "location": 0.15,
+          "time": 0.1
+        },
+        "best_threshold": 0.55,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "tn": 50,
+        "fp": 0,
+        "fn": 0,
+        "tp": 50,
+        "curated_probe_scores": {
+          "en_paraphrase": 0.5946,
+          "mr_crosslingual": 0.3576,
+          "hi_crosslingual": 0.5054
+        }
+      },
+      {
+        "weights": {
+          "text": 0.8,
+          "location": 0.12,
+          "time": 0.08
+        },
+        "best_threshold": 0.55,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "tn": 50,
+        "fp": 0,
+        "fn": 0,
+        "tp": 50,
+        "curated_probe_scores": {
+          "en_paraphrase": 0.5676,
+          "mr_crosslingual": 0.3147,
+          "hi_crosslingual": 0.4724
+        }
+      }
+    ],
+    "rag_hard_partial_query_grid": [
+      {
+        "weights": {
+          "vector": 0.62,
+          "keyword": 0.2
+        },
+        "hit_at_1": 1.0,
+        "hit_at_3": 1.0,
+        "mrr": 1.0,
+        "avg_query_ms": 7.804
+      },
+      {
+        "weights": {
+          "vector": 0.7,
+          "keyword": 0.15
+        },
+        "hit_at_1": 1.0,
+        "hit_at_3": 1.0,
+        "mrr": 1.0,
+        "avg_query_ms": 7.343
+      },
+      {
+        "weights": {
+          "vector": 0.55,
+          "keyword": 0.25
+        },
+        "hit_at_1": 1.0,
+        "hit_at_3": 1.0,
+        "mrr": 1.0,
+        "avg_query_ms": 7.688
+      },
+      {
+        "weights": {
+          "vector": 0.5,
+          "keyword": 0.35
+        },
+        "hit_at_1": 1.0,
+        "hit_at_3": 1.0,
+        "mrr": 1.0,
+        "avg_query_ms": 8.805
+      },
+      {
+        "weights": {
+          "vector": 0.8,
+          "keyword": 0.1
+        },
+        "hit_at_1": 1.0,
+        "hit_at_3": 1.0,
+        "mrr": 1.0,
+        "avg_query_ms": 9.744
+      }
+    ]
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "name": "Sutra AI — Public Grievance Service",
+  "short_name": "Sutra AI",
+  "description": "Agentic AI Civic Grievance Redressal & Officer Decision-Support Platform",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#fbfaf7",
+  "theme_color": "#553463",
+  "lang": "en"
+}
