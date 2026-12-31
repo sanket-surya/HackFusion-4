@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import json
 import logging
 import re
 import threading
@@ -176,9 +177,10 @@ def send_whatsapp_message(
     *,
     to_number: str,
     body: str,
+    content_variables: dict[str, str] | None = None,
     settings: Settings | None = None,
 ) -> dict[str, Any]:
-    """Send a single WhatsApp message via Twilio REST API or safe console fallback."""
+    """Send a single WhatsApp message via Twilio REST API (Body or ContentSid) or console."""
     cfg = settings or get_settings()
     mode = cfg.active_whatsapp_mode
     if mode == "disabled":
@@ -199,10 +201,18 @@ def send_whatsapp_message(
 
     from_norm = normalize_whatsapp_number(cfg.twilio_whatsapp_from)
     url = f"https://api.twilio.com/2010-04-01/Accounts/{cfg.twilio_account_sid.strip()}/Messages.json"
+    form_data: dict[str, str] = {"From": from_norm, "To": to_norm}
+    content_sid = (cfg.twilio_content_sid or "").strip()
+    if content_sid:
+        vars_map = content_variables or {"1": clean_body[:200], "2": "Sutra AI"}
+        form_data["ContentSid"] = content_sid
+        form_data["ContentVariables"] = json.dumps(vars_map, ensure_ascii=False)
+    else:
+        form_data["Body"] = clean_body
     try:
         resp = httpx.post(
             url,
-            data={"From": from_norm, "To": to_norm, "Body": clean_body},
+            data=form_data,
             auth=(cfg.twilio_account_sid.strip(), cfg.twilio_auth_token.strip()),
             timeout=10.0,
         )
@@ -251,8 +261,18 @@ def dispatch_whatsapp_grievance_event_async(
     )
 
     def _run() -> None:
+        sla_part = f" · {details['sla_due']}" if details and details.get("sla_due") else ""
+        vars_map = {
+            "1": f"{grievance_id} ({status})",
+            "2": f"{department}{sla_part}",
+        }
         for recipient in recipients:
-            res = send_whatsapp_message(to_number=recipient, body=body, settings=cfg)
+            res = send_whatsapp_message(
+                to_number=recipient,
+                body=body,
+                content_variables=vars_map,
+                settings=cfg,
+            )
             if res.get("status") != "SENT":
                 logger.warning("WhatsApp alert failed for %s: %s", grievance_id, res.get("error"))
 
