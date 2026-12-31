@@ -95,6 +95,14 @@ class Settings(BaseSettings):
     email_max_retries: int = Field(default=3, ge=1, le=10)
     email_rate_limit_per_minute: int = Field(default=30, ge=1, le=1000)
 
+    # WhatsApp notifications & inbound webhook (Twilio Sandbox / console / disabled)
+    whatsapp_provider: str = "disabled"
+    twilio_account_sid: str = ""
+    twilio_auth_token: str = ""
+    twilio_whatsapp_from: str = "whatsapp:+14155238886"
+    whatsapp_default_recipient: str = ""
+    whatsapp_verify_signature: bool = True
+
     @property
     def active_email_mode(self) -> str:
         provider = self.email_provider.strip().lower()
@@ -102,6 +110,20 @@ class Settings(BaseSettings):
             return "smtp"
         if provider == "resend" and self.resend_api_key.strip():
             return "resend"
+        if provider == "console":
+            return "console"
+        return "disabled"
+
+    @property
+    def active_whatsapp_mode(self) -> str:
+        provider = self.whatsapp_provider.strip().lower()
+        if (
+            provider == "twilio"
+            and self.twilio_account_sid.strip()
+            and self.twilio_auth_token.strip()
+            and self.twilio_whatsapp_from.strip()
+        ):
+            return "twilio"
         if provider == "console":
             return "console"
         return "disabled"

@@ -918,6 +918,24 @@ def notify_grievance_event(
                 sync=sync,
             ))
 
+    # Optional post-commit WhatsApp alert hook (non-blocking, disabled unless configured).
+    if citizen_event or officer_event or admin_event:
+        try:
+            from backend.app.services.whatsapp import dispatch_whatsapp_grievance_event_async
+
+            dispatch_whatsapp_grievance_event_async(
+                event_type=citizen_event or officer_event or admin_event or "STATUS_CHANGED",
+                grievance_id=grievance_id,
+                language=lang,
+                is_sensitive=is_sensitive,
+                department=dept_label,
+                status=status_label,
+                details=safe_details,
+                settings=cfg,
+            )
+        except Exception as exc:
+            logger.debug("WhatsApp outbound hook skipped: %s", exc)
+
     return results
 
 

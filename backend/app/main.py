@@ -25,6 +25,7 @@ from backend.app.api.routes.operations import router as operations_router
 from backend.app.api.routes.review_queue import router as review_queue_router
 from backend.app.api.routes.traces import router as traces_router
 from backend.app.api.routes.translation import router as translation_router
+from backend.app.api.routes.whatsapp import router as whatsapp_router
 from backend.app.api.routes.work_orders import router as work_orders_router
 from backend.app.core.config import get_settings
 from backend.app.core.exceptions import DomainError
@@ -115,6 +116,7 @@ def create_app() -> FastAPI:
     app.include_router(translation_router)
     app.include_router(chat_router)
     app.include_router(email_notifications_router)
+    app.include_router(whatsapp_router)
     app.include_router(extensions_router)
 
     dist_dir = Path(__file__).resolve().parents[2] / "frontend" / "dist"
